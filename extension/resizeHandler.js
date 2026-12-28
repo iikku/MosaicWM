@@ -387,6 +387,12 @@ export const ResizeHandler = GObject.registerClass({
         if (WindowState.get(window, 'openedMaximized')) {
             return;
         }
+        // Leaving fullscreen can land back on maximized, which is still sacred. Read the real
+        // state, since the frame may still span the monitor here.
+        if (window.is_maximized() || window.is_fullscreen()) {
+            Logger.log(`[SACRED-EXIT] Window ${window.get_id()} is still maximized or fullscreen - staying isolated`);
+            return;
+        }
         WindowState.set(window, 'unmaximizing', true);
         const maxInfo = WindowState.get(window, 'maximizedUndoInfo');
         if (maxInfo) {
