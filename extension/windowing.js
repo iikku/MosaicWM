@@ -12,7 +12,7 @@ import { afterWorkspaceSwitch } from './timing.js';
 import { TileZone, ZONE_SIDE, SIDE_ZONES } from './constants.js';
 import * as WindowState from './windowState.js';
 import { moveWindowToWorkspace } from './workspaceMove.js';
-import { isWindowAlive } from './liveness.js';
+import { isWindowAlive, isWorkspaceAlive } from './liveness.js';
 import { MosaicConstraints } from './mosaicConstraint.js';
 
 const BLACKLISTED_WM_CLASSES = [
@@ -246,7 +246,7 @@ export const WindowingManager = GObject.registerClass({
             // or the arrival pass initiated it; unmaximize only reads this record.
             if (isSacred && !WindowState.get(window, 'maximizedUndoInfo')) {
                 WindowState.set(window, 'maximizedUndoInfo', {
-                    originalWorkspace: currentIndex,
+                    originalWorkspace: window.get_workspace(),
                     currentWorkspace: target_workspace.index(),
                     monitor,
                     preMaxSize: WindowState.get(window, 'preferredSize') || WindowState.get(window, 'openingSize'),

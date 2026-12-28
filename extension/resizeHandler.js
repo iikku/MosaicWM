@@ -535,7 +535,7 @@ export const ResizeHandler = GObject.registerClass({
         // No longer sacred (unmaximized) means it finished resizing in place; otherwise it's
         // still maximized but moving. Either way we block further size handling here.
         if (!this.windowingManager.isMaximizedOrFullscreen(window)) {
-            this.completeSacredReturn(window, restore.originWorkspaceIndex);
+            this.completeSacredReturn(window, restore.originWorkspace);
         }
         this._sizeChanged = false;
         return true;
@@ -962,11 +962,11 @@ export const ResizeHandler = GObject.registerClass({
 
     // Mutter can skip firing size-changed on a fast toggle, leaving the window
     // stuck on the isolated workspace if nothing else nudges it.
-    scheduleSacredRestoreSafety(window, originWorkspaceIndex) {
+    scheduleSacredRestoreSafety(window, originWorkspace) {
         this._timeoutRegistry.add(constants.SACRED_RESTORE_SAFETY_TIMEOUT_MS, () => {
-            if (WindowState.get(window, 'sacredRestore')?.originWorkspaceIndex === originWorkspaceIndex) {
+            if (WindowState.get(window, 'sacredRestore')?.originWorkspace === originWorkspace) {
                 Logger.log(`[SACRED-TIMEOUT] Window ${window.get_id()} never confirmed unmaximize - forcing deferred move`);
-                this.completeSacredReturn(window, originWorkspaceIndex);
+                this.completeSacredReturn(window, originWorkspace);
             }
             return GLib.SOURCE_REMOVE;
         }, 'resizeHandler_sacredRestoreSafety');
@@ -974,35 +974,35 @@ export const ResizeHandler = GObject.registerClass({
 
     // Clearing the restore below makes this safe to call twice, since the real
     // signal and the timeout above can both end up calling it.
-    completeSacredReturn(window, originWorkspaceIndex) {
+    completeSacredReturn(window, originWorkspace) {
         const restore = WindowState.get(window, 'sacredRestore');
-        if (restore?.originWorkspaceIndex !== originWorkspaceIndex) return;
-
-        Logger.log(`[SACRED-MOVE] Window ${window.get_id()} finished in-place resize. Moving to origin workspace ${originWorkspaceIndex}.`);
+        if (!restore || restore.originWorkspace !== originWorkspace) return;
 
         const workspaceManager = global.workspace_manager;
-        if (originWorkspaceIndex < 0 || originWorkspaceIndex >= workspaceManager.get_n_workspaces()) {
-            WindowState.remove(window, 'sacredRestore');
+        if (!isWorkspaceAlive(originWorkspace, workspaceManager)) {
+            this._abandonSacredReturn(window);
             return;
         }
 
-        const originWS = workspaceManager.get_workspace_by_index(originWorkspaceIndex);
+        Logger.log(`[SACRED-MOVE] Window ${window.get_id()} finished in-place resize. Moving to origin workspace ${originWorkspace.index()}.`);
+
         const monitor = window.get_monitor();
         const oldWorkspace = window.get_workspace();
         // handleUnmaximizeUndo sets this once it already checked the window
         // fits, so the tile pass below doesn't second-guess it as overflow.
         const fitConfirmed = restore.fitConfirmed === true;
 
-        moveWindowToWorkspace(window, originWS, 'sacred-return');
-        originWS.activate(global.get_current_time());
-        this.windowingManager.showWorkspaceSwitcher(originWS, monitor);
+        moveWindowToWorkspace(window, originWorkspace, 'sacred-return');
+        originWorkspace.activate(global.get_current_time());
+        this.windowingManager.showWorkspaceSwitcher(originWorkspace, monitor);
 
         // prevent double-move
         WindowState.remove(window, 'sacredRestore');
 
         afterWorkspaceSwitch(() => {
-            Logger.log(`Triggering tiling in destination workspace ${originWorkspaceIndex}`);
-            this.tilingManager.retileWithAllocation(originWS, monitor, window, { keepOversized: fitConfirmed });
+            if (!isWindowAlive(window) || !isWorkspaceAlive(originWorkspace, workspaceManager)) return;
+            Logger.log(`Triggering tiling in destination workspace ${originWorkspace.index()}`);
+            this.tilingManager.retileWithAllocation(originWorkspace, monitor, window, { keepOversized: fitConfirmed });
             if (isWorkspaceAlive(oldWorkspace, workspaceManager)) {
                 this.tilingManager.tileWorkspaceWindows(oldWorkspace, null, monitor, true);
             }
@@ -1027,22 +1027,16 @@ export const ResizeHandler = GObject.registerClass({
     }
 
     async handleUnmaximizeUndo(window, maxInfo) {
-        const { originalWorkspace: origIndex, monitor, preMaxSize } = maxInfo;
+        const { originalWorkspace, monitor, preMaxSize } = maxInfo;
         const currentWorkspace = window.get_workspace();
-        const workspaceManager = global.workspace_manager;
         const windowId = window.get_id();
 
         if (preMaxSize) {
             WindowState.set(window, 'openingSize', preMaxSize);
         }
 
-        if (origIndex >= workspaceManager.get_n_workspaces()) {
-            this.tilingManager.tileWorkspaceWindows(currentWorkspace, window, monitor);
-            return;
-        }
-
-        const targetWorkspace = workspaceManager.get_workspace_by_index(origIndex);
-        if (currentWorkspace.index() === origIndex) {
+        // With its origin gone there is nowhere to return to, so it settles where it is.
+        if (currentWorkspace === originalWorkspace || !isWorkspaceAlive(originalWorkspace)) {
             this._undoOnSameWorkspace(window, currentWorkspace, monitor, preMaxSize);
             return;
         }
@@ -1053,12 +1047,12 @@ export const ResizeHandler = GObject.registerClass({
 
         // Its zone is reserved, so the fit below would shrink the neighbours for room it never takes.
         if (this.edgeTilingManager.getWindowState(window)?.zone) {
-            this._deferSacredReturn(window, origIndex, preMaxSize);
+            this._deferSacredReturn(window, originalWorkspace, preMaxSize);
             return;
         }
 
         const { canFit } =
-            this._tryFitForUndo(window, targetWorkspace, monitor, preMaxSize);
+            this._tryFitForUndo(window, originalWorkspace, monitor, preMaxSize);
 
         if (!canFit) {
             Logger.log(`[SACRED-STAY] handleUnmaximizeUndo: Window ${windowId} unable to fit even with Smart Resize - staying in current workspace`);
@@ -1066,7 +1060,7 @@ export const ResizeHandler = GObject.registerClass({
             return;
         }
 
-        this._deferSacredReturn(window, origIndex, preMaxSize);
+        this._deferSacredReturn(window, originalWorkspace, preMaxSize);
     }
 
     _undoOnSameWorkspace(window, currentWorkspace, monitor, preMaxSize) {
@@ -1093,7 +1087,7 @@ export const ResizeHandler = GObject.registerClass({
         return { canFit: !overflow };
     }
 
-    _deferSacredReturn(window, origIndex, preMaxSize) {
+    _deferSacredReturn(window, originWorkspace, preMaxSize) {
 
         window.unmaximize();
         WindowState.set(window, 'unmaximizing', true);
@@ -1108,8 +1102,16 @@ export const ResizeHandler = GObject.registerClass({
         // Wait for the real size-changed confirmation instead of guessing with
         // a timer; a fixed delay could move the window before it's actually
         // done resizing, and it'd show up at the destination still huge.
-        WindowState.set(window, 'sacredRestore', { originWorkspaceIndex: origIndex, fitConfirmed: true });
-        this.scheduleSacredRestoreSafety(window, origIndex);
-        Logger.log(`[SACRED-DEFER] Window ${window.get_id()} resizing in place before deferred move to WS ${origIndex}`);
+        WindowState.set(window, 'sacredRestore', { originWorkspace, fitConfirmed: true });
+        this.scheduleSacredRestoreSafety(window, originWorkspace);
+        Logger.log(`[SACRED-DEFER] Window ${window.get_id()} resizing in place before deferred move to WS ${originWorkspace.index()}`);
+    }
+
+    // The origin vanished while the window was still resizing, so it stays and tiles here.
+    _abandonSacredReturn(window) {
+        WindowState.remove(window, 'sacredRestore');
+        WindowState.remove(window, 'isConstrainedByMosaic');
+        this._undoOnSameWorkspace(window, window.get_workspace(), window.get_monitor(),
+            WindowState.get(window, 'targetRestoredSize'));
     }
 } );
