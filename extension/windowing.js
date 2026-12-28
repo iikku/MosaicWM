@@ -41,6 +41,10 @@ export const WindowingManager = GObject.registerClass({
         // Cache for getMonitorWorkspaceWindows; cleared when each tiling operation begins
         // WeakMap<Workspace, Map<String, Window[]>>
         this._windowsCache = new WeakMap();
+
+        // Workspaces added on top of the user's fixed count -> their window-removed handler
+        this._temporaryWorkspaces = new Map();
+        this._activeWorkspaceChangedId = 0;
     }
 
     setEdgeTilingManager(manager) {
@@ -196,12 +200,71 @@ export const WindowingManager = GObject.registerClass({
             Logger.log(`[WORKSPACE] Reusing existing empty workspace at WS-${nextIndex}`);
             targetWorkspace = nextWorkspace;
         } else {
+            targetWorkspace = Meta.prefs_get_dynamic_workspaces()
+                ? null : this._findEmptyWorkspace(currentIndex, primaryOnly);
+            if (targetWorkspace) {
+                Logger.log(`[WORKSPACE] Fixed workspace count - using empty WS-${targetWorkspace.index()}`);
+                return targetWorkspace;
+            }
+
             Logger.log(`[WORKSPACE] Creating new workspace and inserting at WS-${nextIndex}`);
             targetWorkspace = workspaceManager.append_new_workspace(false, this.getTimestamp());
             workspaceManager.reorder_workspace(targetWorkspace, nextIndex);
+            if (!Meta.prefs_get_dynamic_workspaces())
+                this._trackTemporaryWorkspace(targetWorkspace);
         }
 
         return targetWorkspace;
+    }
+
+    // Nearest empty workspace, looking right before left.
+    _findEmptyWorkspace(currentIndex, primaryOnly) {
+        const workspaceManager = global.workspace_manager;
+        const total = workspaceManager.get_n_workspaces();
+        const indices = [];
+        for (let i = currentIndex + 1; i < total; i++) indices.push(i);
+        for (let i = currentIndex - 1; i >= 0; i--) indices.push(i);
+
+        return indices
+            .map(i => workspaceManager.get_workspace_by_index(i))
+            .find(ws => ws.list_windows().every(w => isOnFixedDisplay(w, primaryOnly))) ?? null;
+    }
+
+    // With a fixed count nothing prunes an emptied workspace, and Mutter writes every added one
+    // into the user's num-workspaces setting, so take ours back once it empties.
+    _trackTemporaryWorkspace(workspace) {
+        this._temporaryWorkspaces.set(workspace,
+            workspace.connect('window-removed', () => this._queueTemporaryCleanup()));
+        this._activeWorkspaceChangedId ||= global.workspace_manager.connect(
+            'active-workspace-changed', () => this._queueTemporaryCleanup());
+    }
+
+    // Low priority, so a move or a switch in progress lands before anything is judged empty.
+    _queueTemporaryCleanup() {
+        this._timeoutRegistry.addIdle(() => {
+            this._removeEmptyTemporaryWorkspaces();
+            return GLib.SOURCE_REMOVE;
+        }, 'windowing_temporaryCleanup', GLib.PRIORITY_LOW);
+    }
+
+    _removeEmptyTemporaryWorkspaces() {
+        const workspaceManager = global.workspace_manager;
+        const primaryOnly = Meta.prefs_get_workspaces_only_on_primary();
+
+        for (const [workspace, signalId] of [...this._temporaryWorkspaces]) {
+            const alive = isWorkspaceAlive(workspace);
+            if (alive && (workspace === workspaceManager.get_active_workspace() ||
+                !workspace.list_windows().every(w => isOnFixedDisplay(w, primaryOnly))))
+                continue;
+
+            workspace.disconnect(signalId);
+            this._temporaryWorkspaces.delete(workspace);
+            // Switching to dynamic workspaces hands the pruning back to the shell.
+            if (alive && !Meta.prefs_get_dynamic_workspaces()) {
+                Logger.log(`[WORKSPACE] Removing emptied temporary WS-${workspace.index()}`);
+                workspaceManager.remove_workspace(workspace, this.getTimestamp());
+            }
+        }
     }
 
     moveOversizedWindow(window, options = { switchFocus: true }) {
@@ -579,6 +642,13 @@ export const WindowingManager = GObject.registerClass({
         }
     }
     destroy() {
+        for (const [workspace, signalId] of this._temporaryWorkspaces)
+            workspace.disconnect(signalId);
+        this._temporaryWorkspaces.clear();
+        if (this._activeWorkspaceChangedId) {
+            global.workspace_manager.disconnect(this._activeWorkspaceChangedId);
+            this._activeWorkspaceChangedId = 0;
+        }
         this._edgeTilingManager = null;
         this._animationsManager = null;
         this._tilingManager = null;
