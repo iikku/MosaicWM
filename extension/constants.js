@@ -125,6 +125,9 @@ export const SACRED_ENTER_DEBOUNCE_MS = 200;
 export const OVERVIEW_DRAG_MAX_SIZE = 256;
 export const OVERVIEW_DRAG_OPACITY = 224;
 
+// Longer than the safety timeout of a window on its way back from being maximized
+export const EMPTY_HOME_GRACE_MS = 2500;
+
 export const ANIMATION_DIFF_THRESHOLD = 10;
 
 // Leeway for seeing a committed size as the ease's own echo; past it, the client picked the size

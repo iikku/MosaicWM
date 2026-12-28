@@ -9,6 +9,8 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as WorkspaceSwitcherPopup from 'resource:///org/gnome/shell/ui/workspaceSwitcherPopup.js';
 import { afterWorkspaceSwitch } from './timing.js';
 
+import * as constants from './constants.js';
+import { SubWorkspaces, isWorkspaceEmpty } from './subWorkspaces.js';
 import { TileZone, ZONE_SIDE, SIDE_ZONES } from './constants.js';
 import * as WindowState from './windowState.js';
 import { moveWindowToWorkspace } from './workspaceMove.js';
@@ -42,11 +44,14 @@ export const WindowingManager = GObject.registerClass({
         // WeakMap<Workspace, Map<String, Window[]>>
         this._windowsCache = new WeakMap();
 
-        // Isolated workspace -> the one its sacred window came from
-        this._homeWorkspaces = new WeakMap();
-        // Workspaces added on top of the user's fixed count -> their window-removed handler
-        this._temporaryWorkspaces = new Map();
-        this._activeWorkspaceChangedId = 0;
+        // Workspaces added on top of the user's fixed count
+        this._temporaryWorkspaces = new Set();
+        this._emptiedCheckId = 0;
+
+        this.subWorkspaces = new SubWorkspaces();
+        this.subWorkspaces.enableKeys();
+        this._activeWorkspaceChangedId = global.workspace_manager.connect(
+            'active-workspace-changed', () => this.queueEmptiedCheck());
     }
 
     setEdgeTilingManager(manager) {
@@ -188,90 +193,117 @@ export const WindowingManager = GObject.registerClass({
         }
     }
 
+    // Always beside the origin, and a sub-workspace of the origin's home.
     createOrReuseAdjacentWorkspace(originWorkspace) {
         const workspaceManager = global.workspace_manager;
-        const currentIndex = originWorkspace.index();
-        const nextIndex = currentIndex + 1;
-        const totalWorkspaces = workspaceManager.get_n_workspaces();
-        const nextWorkspace = nextIndex < totalWorkspaces ? workspaceManager.get_workspace_by_index(nextIndex) : null;
+        const home = this.subWorkspaces.homeOf(originWorkspace);
+        const nextIndex = originWorkspace.index() + 1;
+        const nextWorkspace = nextIndex < workspaceManager.get_n_workspaces()
+            ? workspaceManager.get_workspace_by_index(nextIndex) : null;
 
         let targetWorkspace;
-        // Mutter lists windows on fixed displays in every workspace.
-        const primaryOnly = Meta.prefs_get_workspaces_only_on_primary();
-        if (nextWorkspace && nextWorkspace.list_windows().every(w => isOnFixedDisplay(w, primaryOnly))) {
+        // With a fixed count an empty workspace has a number the user counts on.
+        if (Meta.prefs_get_dynamic_workspaces() && nextWorkspace && isWorkspaceEmpty(nextWorkspace)) {
             Logger.log(`[WORKSPACE] Reusing existing empty workspace at WS-${nextIndex}`);
             targetWorkspace = nextWorkspace;
         } else {
-            targetWorkspace = Meta.prefs_get_dynamic_workspaces()
-                ? null : this._findEmptyWorkspace(currentIndex, primaryOnly);
-            if (targetWorkspace) {
-                Logger.log(`[WORKSPACE] Fixed workspace count - using empty WS-${targetWorkspace.index()}`);
-                return targetWorkspace;
-            }
-
-            Logger.log(`[WORKSPACE] Creating new workspace and inserting at WS-${nextIndex}`);
-            targetWorkspace = workspaceManager.append_new_workspace(false, this.getTimestamp());
-            workspaceManager.reorder_workspace(targetWorkspace, nextIndex);
-            if (!Meta.prefs_get_dynamic_workspaces())
-                this._trackTemporaryWorkspace(targetWorkspace);
+            targetWorkspace = this._insertWorkspace(nextIndex);
+            this._trackTemporaryWorkspace(targetWorkspace);
         }
 
+        this.subWorkspaces.adopt(home, targetWorkspace);
         return targetWorkspace;
     }
 
-    // Only a sacred window has a home to return to, so a regular one landing here clears the record.
-    _recordHome(workspace, home, isSacred) {
-        if (isSacred) this._homeWorkspaces.set(workspace, home);
-        else this._homeWorkspaces.delete(workspace);
-    }
-
-    _homeOf(workspace) {
-        const home = this._homeWorkspaces.get(workspace);
-        if (home === workspace || !isWorkspaceAlive(home)) return null;
-        return home;
-    }
-
-    // Nearest empty workspace, looking right before left.
-    _findEmptyWorkspace(currentIndex, primaryOnly) {
+    _insertWorkspace(index) {
+        Logger.log(`[WORKSPACE] Creating new workspace and inserting at WS-${index}`);
         const workspaceManager = global.workspace_manager;
-        const total = workspaceManager.get_n_workspaces();
-        const indices = [];
-        for (let i = currentIndex + 1; i < total; i++) indices.push(i);
-        for (let i = currentIndex - 1; i >= 0; i--) indices.push(i);
+        const workspace = workspaceManager.append_new_workspace(false, this.getTimestamp());
+        workspaceManager.reorder_workspace(workspace, index);
+        return workspace;
+    }
 
-        return indices
-            .map(i => workspaceManager.get_workspace_by_index(i))
-            .find(ws => ws.list_windows().every(w => isOnFixedDisplay(w, primaryOnly))) ?? null;
+    // Where a regular window belongs when the given workspace is taken by a maximized one. A lone
+    // maximized window sits on a home itself, so a new home slides in under it, and the window
+    // stays exactly where it is, now on a sub-workspace.
+    homeForRegular(workspace, monitor) {
+        const home = this.subWorkspaces.homeOf(workspace);
+        if (!this.hasSacredWindow(home, monitor)) return home;
+
+        const newHome = this._insertWorkspace(home.index());
+        // Empty until its window lands, which can take a client a moment.
+        Main.wm.keepWorkspaceAlive(newHome, constants.EMPTY_HOME_GRACE_MS);
+        this.subWorkspaces.adopt(newHome, home);
+        for (const other of this.subWorkspaces.subsOf(home)) this.subWorkspaces.adopt(newHome, other);
+        this._trackTemporaryWorkspace(home);
+
+        for (const window of this.getMonitorWorkspaceWindows(home, monitor)) {
+            if (this.isMaximizedOrFullscreen(window)) this._rememberHome(window, newHome, monitor);
+            else if (window.minimized) moveWindowToWorkspace(window, newHome, 'stay-home');
+        }
+        Logger.log(`[WORKSPACE] WS-${newHome.index()} is the new home of WS-${home.index()}`);
+        return newHome;
+    }
+
+    // Unmaximizing takes the window back to its home, so it counts as sent away from there.
+    _rememberHome(window, home, monitor) {
+        const previous = WindowState.get(window, 'maximizedUndoInfo');
+        WindowState.set(window, 'maximizedUndoInfo', {
+            originalWorkspace: home,
+            monitor,
+            preMaxSize: previous?.preMaxSize ||
+                WindowState.get(window, 'preferredSize') || WindowState.get(window, 'openingSize'),
+        });
+        WindowState.remove(window, 'openedMaximized');
+    }
+
+    // A workspace that emptied while its sub-workspaces are still in use.
+    _heirOf(workspace) {
+        return this.subWorkspaces.subsOf(workspace).find(ws => !isWorkspaceEmpty(ws)) ?? null;
+    }
+
+    // GNOME prunes an emptied dynamic workspace, home or not. With a fixed count the heir has to
+    // take over the home's place in the count along with its number.
+    _handOverEmptiedHomes() {
+        if (Meta.prefs_get_dynamic_workspaces()) return;
+        for (const home of this.subWorkspaces.numbered()) {
+            const heir = !home.active && isWorkspaceEmpty(home) ? this._heirOf(home) : null;
+            if (!heir) continue;
+            this._untrackTemporaryWorkspace(heir);
+            this._trackTemporaryWorkspace(home);
+            this.subWorkspaces.promote(heir);
+            this.subWorkspaces.release(home);
+        }
     }
 
     // With a fixed count nothing prunes an emptied workspace, and Mutter writes every added one
     // into the user's num-workspaces setting, so take ours back once it empties.
     _trackTemporaryWorkspace(workspace) {
-        this._temporaryWorkspaces.set(workspace,
-            workspace.connect('window-removed', () => this._queueTemporaryCleanup()));
-        this._activeWorkspaceChangedId ||= global.workspace_manager.connect(
-            'active-workspace-changed', () => this._queueTemporaryCleanup());
+        if (!Meta.prefs_get_dynamic_workspaces()) this._temporaryWorkspaces.add(workspace);
+    }
+
+    _untrackTemporaryWorkspace(workspace) {
+        this._temporaryWorkspaces.delete(workspace);
     }
 
     // Low priority, so a move or a switch in progress lands before anything is judged empty.
-    _queueTemporaryCleanup() {
-        this._timeoutRegistry.addIdle(() => {
+    queueEmptiedCheck() {
+        if (this._emptiedCheckId || !this._timeoutRegistry) return;
+        this._emptiedCheckId = this._timeoutRegistry.addIdle(() => {
+            this._emptiedCheckId = 0;
+            this.subWorkspaces.releaseEmptied();
+            this._handOverEmptiedHomes();
             this._removeEmptyTemporaryWorkspaces();
             return GLib.SOURCE_REMOVE;
-        }, 'windowing_temporaryCleanup', GLib.PRIORITY_LOW);
+        }, 'windowing_emptiedCheck', GLib.PRIORITY_LOW);
     }
 
     _removeEmptyTemporaryWorkspaces() {
         const workspaceManager = global.workspace_manager;
-        const primaryOnly = Meta.prefs_get_workspaces_only_on_primary();
-
-        for (const [workspace, signalId] of [...this._temporaryWorkspaces]) {
+        for (const workspace of [...this._temporaryWorkspaces]) {
             const alive = isWorkspaceAlive(workspace);
-            if (alive && (workspace === workspaceManager.get_active_workspace() ||
-                !workspace.list_windows().every(w => isOnFixedDisplay(w, primaryOnly))))
-                continue;
+            if (alive && (workspace.active || !isWorkspaceEmpty(workspace))) continue;
 
-            workspace.disconnect(signalId);
             this._temporaryWorkspaces.delete(workspace);
             // Switching to dynamic workspaces hands the pruning back to the shell.
             if (alive && !Meta.prefs_get_dynamic_workspaces()) {
@@ -279,6 +311,25 @@ export const WindowingManager = GObject.registerClass({
                 workspaceManager.remove_workspace(workspace, this.getTimestamp());
             }
         }
+    }
+
+    // A maximized window needs a sub-workspace to itself; an overflowing one can share.
+    _pickOverflowTarget(window, monitor, isSacred) {
+        const origin = window.get_workspace();
+        const shared = isSacred ? null : this.subWorkspaces.subsOf(this.subWorkspaces.homeOf(origin))
+            .find(ws => ws !== origin && this._tilingManager?.canFitWindow(window, ws, monitor));
+        if (shared) {
+            Logger.log(`[PLACEMENT] Window fits in sub-workspace WS-${shared.index()}`);
+            return shared;
+        }
+        return this.createOrReuseAdjacentWorkspace(origin);
+    }
+
+    // Opened next to another maximized window, it still belongs home, not beside that one.
+    _returnWorkspaceFor(window, monitor) {
+        const origin = window.get_workspace();
+        return this.hasSacredWindow(origin, monitor, window.get_id())
+            ? this.subWorkspaces.homeOf(origin) : origin;
     }
 
     moveOversizedWindow(window, options = { switchFocus: true }) {
@@ -298,40 +349,19 @@ export const WindowingManager = GObject.registerClass({
             Logger.log(`moveOversizedWindow: origin=${currentIndex}`);
 
             const isSacred = this.isMaximizedOrFullscreen(window);
-            const nextIndex = currentIndex + 1;
-            const totalWorkspaces = workspaceManager.get_n_workspaces();
-            let target_workspace = null;
-
-            // GNOME's dynamic workspaces may have no workspace at nextIndex yet
-            const nextWorkspace = nextIndex < totalWorkspaces ? workspaceManager.get_workspace_by_index(nextIndex) : null;
-
-            if (isSacred) {
-                Logger.log(`[PLACEMENT] Sacred window detected - targeting strictly WS-${nextIndex} for isolation`);
-                target_workspace = this.createOrReuseAdjacentWorkspace(workspaceManager.get_workspace_by_index(currentIndex));
-            } else {
-                Logger.log(`[PLACEMENT] Overflow window detected - targeting strictly WS-${nextIndex}`);
-                if (nextWorkspace && this._tilingManager && this._tilingManager.canFitWindow(window, nextWorkspace, monitor)) {
-                    Logger.log(`[PLACEMENT] Window fits in existing adjacent WS-${nextIndex}`);
-                    target_workspace = nextWorkspace;
-                } else {
-                    Logger.log(`[PLACEMENT] Adjacent WS-${nextIndex} is full or missing - creating new workspace`);
-                    target_workspace = this.createOrReuseAdjacentWorkspace(workspaceManager.get_workspace_by_index(currentIndex));
-                }
-            }
+            const target_workspace = this._pickOverflowTarget(window, monitor, isSacred);
 
             // A sacred exile always leaves the undo data behind, whether the debounce
             // or the arrival pass initiated it; unmaximize only reads this record.
             if (isSacred && !WindowState.get(window, 'maximizedUndoInfo')) {
                 WindowState.set(window, 'maximizedUndoInfo', {
-                    originalWorkspace: window.get_workspace(),
-                    currentWorkspace: target_workspace.index(),
+                    originalWorkspace: this._returnWorkspaceFor(window, monitor),
                     monitor,
                     preMaxSize: WindowState.get(window, 'preferredSize') || WindowState.get(window, 'openingSize'),
                 });
             }
 
             const previous_workspace = window.get_workspace();
-            this._recordHome(target_workspace, previous_workspace, isSacred);
             const switchFocusRequested = options.switchFocus !== false;
 
             moveWindowToWorkspace(window, target_workspace, 'overflow');
@@ -540,7 +570,7 @@ export const WindowingManager = GObject.registerClass({
             const currentIndex = this._indexOfWorkspace(workspace);
             if (currentIndex < 0) return GLib.SOURCE_REMOVE;
 
-            const target = this._homeOf(workspace) ??
+            const target = this._ownFamilyTarget(workspace) ??
                 this._pickRenavigateTarget(workspace, currentIndex, lastVisitedIndex);
 
             if (target && target.index() >= 0 && target.index() !== currentIndex) {
@@ -552,6 +582,12 @@ export const WindowingManager = GObject.registerClass({
 
             return GLib.SOURCE_REMOVE;
         }, 'windowing_renavigate', GLib.PRIORITY_LOW);
+    }
+
+    // Out of a sub-workspace the way leads home, and out of an emptied home to what it left behind.
+    _ownFamilyTarget(workspace) {
+        if (this.subWorkspaces.isSub(workspace)) return this.subWorkspaces.homeOf(workspace);
+        return this._heirOf(workspace);
     }
 
     // This workspace may already be gone when the caller's idle runs, and workspace.index() throws
@@ -658,14 +694,10 @@ export const WindowingManager = GObject.registerClass({
         }
     }
     destroy() {
-        for (const [workspace, signalId] of this._temporaryWorkspaces)
-            workspace.disconnect(signalId);
         this._temporaryWorkspaces.clear();
-        if (this._activeWorkspaceChangedId) {
-            global.workspace_manager.disconnect(this._activeWorkspaceChangedId);
-            this._activeWorkspaceChangedId = 0;
-        }
-        this._homeWorkspaces = new WeakMap();
+        global.workspace_manager.disconnect(this._activeWorkspaceChangedId);
+        this._activeWorkspaceChangedId = 0;
+        this.subWorkspaces.destroy();
         this._edgeTilingManager = null;
         this._animationsManager = null;
         this._tilingManager = null;

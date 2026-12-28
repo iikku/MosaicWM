@@ -43,6 +43,8 @@ export const DragHandler = GObject.registerClass({
         this._lastReorderMonitor = null;
         this._suspendedWindow = null;
         this._suspendedGrabOp = null;
+        this._grabbedWindow = null;
+        this._grabWorkspace = null;
     }
 
     get windowingManager() { return this._ext.windowingManager; }
@@ -56,6 +58,10 @@ export const DragHandler = GObject.registerClass({
 
     isRestoringFromEdgeTile(now) {
         return now < this._restoreSettlesAt;
+    }
+
+    isMoving(window) {
+        return this._grabbedWindow === window && isMoveGrabOp(this._currentGrabOp);
     }
 
     clearGhostWindows() {
@@ -117,6 +123,8 @@ export const DragHandler = GObject.registerClass({
         }
 
         this._currentGrabOp = grabpo;
+        this._grabbedWindow = window;
+        this._grabWorkspace = window.get_workspace();
         this._ext.overviewDrag?.begin(window, grabpo);
         if (isResizeGrabOp(grabpo)) {
             this._ext.resizeHandler.onResizeBegin(window, grabpo);
@@ -292,6 +300,14 @@ export const DragHandler = GObject.registerClass({
 
     _grabOpEndHandler = (_display, window, grabpo) => {
         this._currentGrabOp = null;
+        this._grabbedWindow = null;
+        const grabWorkspace = this._grabWorkspace;
+        this._grabWorkspace = null;
+        this._endGrab(window, grabpo);
+        this._ext.resizeHandler.finishDragOutOfMaximized(window, grabWorkspace);
+    };
+
+    _endGrab(window, grabpo) {
         if (this._dropFromOverview(window)) return;
 
         const target = window === this._draggedWindow && isMoveGrabOp(grabpo) &&
@@ -303,7 +319,7 @@ export const DragHandler = GObject.registerClass({
             return;
         }
         this._finishGrab(window, grabpo, target);
-    };
+    }
 
     // Escape ends a move by putting the window back where the grab began, while a release
     // leaves it under the pointer. A cancelled drag mustn't land in the zone it was over.

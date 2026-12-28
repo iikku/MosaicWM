@@ -149,6 +149,8 @@ export const AnimationsManager = GObject.registerClass({
     shouldAnimateWindow(window, draggedWindow = null) {
         if (!getAnimationsEnabled()) return false;
         if (Main.overview.visible) return false;
+        // Out of sight the actor is unmapped and the ease would stall until someone comes to look.
+        if (window.get_workspace()?.active === false) return false;
         if (this._resizingWindowId !== null) {
             // A leaked id here would quietly stop every window animating, so log it
             Logger.log(`[ANIM-DIAG] shouldAnimate ${window.get_id()}: no ease (resizingWindowId=${this._resizingWindowId})`);

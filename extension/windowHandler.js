@@ -462,6 +462,10 @@ export const WindowHandler = GObject.registerClass({
                     Logger.log('WindowHandler: Skipped include - invalid workArea');
                     return GLib.SOURCE_REMOVE;
                 }
+                if (this._belongsAtHome(window, workspace, monitor)) {
+                    this._settleAtHome(window, workspace, monitor);
+                    return GLib.SOURCE_REMOVE;
+                }
                 if (this.tilingManager.retileWithAllocation(workspace, monitor, window, { dryRun: true }).overflow) {
                     Logger.log('Re-include: does not fit even at floor sizes; moving to overflow');
                     this.windowingManager.moveOversizedWindow(window).catch(e =>
@@ -756,14 +760,16 @@ export const WindowHandler = GObject.registerClass({
         return 'denied';
     }
 
-    // Recover from a workspace removed mid-flight (async smart resize can leave index -1),
-    // falling back to the window's current one; {skip:true} when there's nowhere valid.
+    // Recover from a workspace removed mid-flight (async smart resize can leave index -1), or one
+    // the window was moved off while it waited, falling back to the window's current one;
+    // {skip:true} when there's nowhere valid.
     _resolveQueueItemWorkspace(window, workspace) {
-        if (isWorkspaceAlive(workspace)) return { skip: false, workspace };
-
         const currentWorkspace = window.get_workspace();
+        const movedAway = !window.is_on_all_workspaces() && isWorkspaceAlive(currentWorkspace) && currentWorkspace !== workspace;
+        if (isWorkspaceAlive(workspace) && !movedAway) return { skip: false, workspace };
+
         if (isWorkspaceAlive(currentWorkspace)) {
-            Logger.log(`Evaluation queue: stale workspace (index -1), using window's current WS-${currentWorkspace.index()}`);
+            Logger.log(`Evaluation queue: window ${window.get_id()} is no longer on its queued workspace, using WS-${currentWorkspace.index()}`);
             return { skip: false, workspace: currentWorkspace };
         }
         Logger.log(`Evaluation queue: window ${window.get_id()} has invalid workspace, skipping`);
@@ -915,12 +921,43 @@ export const WindowHandler = GObject.registerClass({
             return { handled: true, result: workspace };
         }
 
+        if (this._belongsAtHome(window, workspace, monitor)) {
+            this._settleAtHome(window, workspace, monitor);
+            // Not an overflow for the rest of the batch to follow: each one goes home by itself.
+            return { handled: true, result: workspace };
+        }
+
         if (hasExistingSacred || (isIncomingSacred && otherWindows.length > 0)) {
             Logger.log(`Sacred Isolation triggered (IncomingSacred: ${isIncomingSacred}, HasExistingSacred: ${hasExistingSacred}) - isolating`);
             this.revealPendingEntrance(window);
             return { handled: true, result: await this.windowingManager.moveOversizedWindow(window) };
         }
         return { handled: false };
+    }
+
+    // A window on a fixed display is on every workspace, so there is no other one to send it to.
+    _belongsAtHome(window, workspace, monitor) {
+        return isWindowAlive(window) && window.get_workspace() === workspace && !window.is_on_all_workspaces() &&
+            !this.windowingManager.isMaximizedOrFullscreen(window) &&
+            this.windowingManager.hasSacredWindow(workspace, monitor, window.get_id());
+    }
+
+    // A regular window never joins a maximized one. It goes home, and the view follows only a
+    // window that got the focus: one opening by itself must not interrupt a video.
+    _settleAtHome(window, workspace, monitor) {
+        const home = this.windowingManager.homeForRegular(workspace, monitor);
+        const wantsView = workspace.active &&
+            (window.has_focus() || WindowState.get(window, 'focusVerdict') === 'queued');
+        Logger.log(`Window ${window.get_id()} settles at home on WS-${home.index()}, view follows: ${wantsView}`);
+
+        this.revealPendingEntrance(window);
+        // Its arrival at home is a new one, not the duplicate the queue would take it for.
+        WindowState.remove(window, 'lastEvaluatedAt');
+        moveWindowToWorkspace(window, home, 'settle-home');
+        if (wantsView) {
+            home.activate_with_focus(window, global.get_current_time());
+            this.windowingManager.showWorkspaceSwitcher(home, monitor);
+        }
     }
 
     // A client that restores its own maximized state at launch (its saved
@@ -1449,6 +1486,8 @@ export const WindowHandler = GObject.registerClass({
 
         // Mark as DnD arrival; triggers expansion after tiling
         WindowState.set(WINDOW, 'arrivedFromDnD', true);
+        // The user gave it a new place, so unmaximizing must not take it back to the old one.
+        WindowState.remove(WINDOW, 'maximizedUndoInfo');
 
         WindowState.remove(WINDOW, 'previousWorkspace');
         WindowState.remove(WINDOW, 'removedTimestamp');
@@ -1466,6 +1505,7 @@ export const WindowHandler = GObject.registerClass({
 
     onWindowRemoved(workspace, window) {
         this.windowingManager.invalidateWindowsCache();
+        this.windowingManager.queueEmptiedCheck();
         if (!this._ext.windowingManager.isRelated(window) && this._wasExcluded(window)) {
             return;
         }
@@ -1535,7 +1575,7 @@ export const WindowHandler = GObject.registerClass({
                     }
                     if (wasMovedByOverflow) {
                         Logger.log('_windowRemoved: Workspace empty but window was moved by overflow; skipping navigation');
-                    } else if (keepOriginInView) {
+                    } else if (keepOriginInView && !this.windowingManager.subWorkspaces.isSub(WORKSPACE)) {
                         Logger.log('_windowRemoved: Workspace emptied by a drop in the overview; staying on it');
                     } else {
                         Logger.log('_windowRemoved: Workspace truly empty, navigating away');

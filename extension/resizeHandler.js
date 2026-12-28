@@ -395,7 +395,12 @@ export const ResizeHandler = GObject.registerClass({
         }
         WindowState.set(window, 'unmaximizing', true);
         const maxInfo = WindowState.get(window, 'maximizedUndoInfo');
-        if (maxInfo) {
+        if (maxInfo && this._ext.dragHandler.isMoving(window)) {
+            // Pulled out of being maximized: where it goes is decided when it is let go.
+            WindowState.set(window, 'returnAfterDrag', maxInfo);
+            WindowState.remove(window, 'maximizedUndoInfo');
+            this._clearTransitionSoon(window);
+        } else if (maxInfo) {
             Logger.log(`[SACRED-EXIT] Window ${window.get_id()} was unmaximized - attempting undo`);
             this.handleUnmaximizeUndo(window, maxInfo);
             WindowState.remove(window, 'maximizedUndoInfo');
@@ -406,12 +411,31 @@ export const ResizeHandler = GObject.registerClass({
             if (preferredSize) {
                 WindowState.set(window, 'targetRestoredSize', preferredSize);
             }
-            this._timeoutRegistry.add(constants.RESIZE_SETTLE_DELAY_MS, () => {
-                WindowState.remove(window, 'unmaximizing');
-                WindowState.remove(window, 'targetRestoredSize');
-                return GLib.SOURCE_REMOVE;
-            }, 'resizeHandler_settleSoloUnmaximize');
+            this._clearTransitionSoon(window);
         }
+    }
+
+    _clearTransitionSoon(window) {
+        this._timeoutRegistry.add(constants.RESIZE_SETTLE_DELAY_MS, () => {
+            WindowState.remove(window, 'unmaximizing');
+            WindowState.remove(window, 'targetRestoredSize');
+            return GLib.SOURCE_REMOVE;
+        }, 'resizeHandler_settleSoloUnmaximize');
+    }
+
+    // Let go on the sub-workspace it was maximized on, a window goes home as if it had been
+    // restored there. Let go anywhere else, it stays where it was put.
+    finishDragOutOfMaximized(window, workspace) {
+        const maxInfo = WindowState.get(window, 'returnAfterDrag');
+        WindowState.remove(window, 'returnAfterDrag');
+        if (!maxInfo || !isWindowAlive(window) || window.get_workspace() !== workspace ||
+            this.windowingManager.isMaximizedOrFullscreen(window))
+            return;
+
+        this.handleUnmaximizeUndo(window, maxInfo);
+        // It already has its restored size, so no size change will come to complete the return.
+        const restore = WindowState.get(window, 'sacredRestore');
+        if (restore) this.completeSacredReturn(window, restore.originWorkspace);
     }
 
     // Mutter moves the frame and syncs its geometry, size-changed included, before it updates
@@ -1036,13 +1060,15 @@ export const ResizeHandler = GObject.registerClass({
     }
 
     async handleUnmaximizeUndo(window, maxInfo) {
-        const { originalWorkspace, monitor, preMaxSize } = maxInfo;
+        const { monitor, preMaxSize } = maxInfo;
         const currentWorkspace = window.get_workspace();
         const windowId = window.get_id();
 
         if (preMaxSize) {
             WindowState.set(window, 'openingSize', preMaxSize);
         }
+
+        const originalWorkspace = this._returnWorkspace(window, maxInfo);
 
         // With its origin gone there is nowhere to return to, so it settles where it is.
         if (currentWorkspace === originalWorkspace || !isWorkspaceAlive(originalWorkspace)) {
@@ -1070,6 +1096,14 @@ export const ResizeHandler = GObject.registerClass({
         }
 
         this._deferSacredReturn(window, originalWorkspace, preMaxSize);
+    }
+
+    // Another maximized window may have taken the origin over since.
+    _returnWorkspace(window, { originalWorkspace, monitor }) {
+        if (!isWorkspaceAlive(originalWorkspace) || originalWorkspace === window.get_workspace() ||
+            !this.windowingManager.hasSacredWindow(originalWorkspace, monitor))
+            return originalWorkspace;
+        return this.windowingManager.homeForRegular(originalWorkspace, monitor);
     }
 
     _undoOnSameWorkspace(window, currentWorkspace, monitor, preMaxSize) {

@@ -73,9 +73,10 @@ export class OverviewDrag {
         if (!target) return null;
         if (target.insertAt === undefined) return target.workspace;
 
+        const { subWorkspaces } = this._ext.windowingManager;
         const manager = global.workspace_manager;
         const workspace = manager.append_new_workspace(false, global.get_current_time());
-        manager.reorder_workspace(workspace, target.insertAt);
+        manager.reorder_workspace(workspace, subWorkspaces.insertionIndex(target.insertAt));
         return workspace;
     }
 
@@ -170,8 +171,7 @@ export class OverviewDrag {
     }
 
     _workspaceAt(index) {
-        const manager = global.workspace_manager;
-        return index < manager.get_n_workspaces() ? manager.get_workspace_by_index(index) : null;
+        return this._ext.windowingManager.subWorkspaces.targetForNumber(index + 1, false);
     }
 
     // Mutter brings a window being moved along when the workspace changes.
@@ -305,8 +305,10 @@ export class OverviewDrag {
     }
 
     _targetFor(workspace, actor) {
-        if (!workspace || workspace === this._window.get_workspace()) return null;
-        return { workspace, actor };
+        if (!workspace) return null;
+        // A sub-workspace is taken by the window that needed it, so a drop there means its home.
+        const home = this._ext.windowingManager.subWorkspaces.homeOf(workspace);
+        return home === this._window.get_workspace() ? null : { workspace: home, actor };
     }
 
     _setTarget(target) {
