@@ -104,7 +104,8 @@ export class SubWorkspaceVisuals {
     // hands the space that frees to the gaps around it.
     _groupThumbnails(thumbnailsBox) {
         const thumbnails = thumbnailsBox._thumbnails;
-        const slots = thumbnails.map(thumbnail => thumbnail.get_allocation_box());
+        // Not get_allocation_box(): with a relayout pending it would start another one inside this one.
+        const slots = thumbnails.map(thumbnail => thumbnail.allocation.copy());
         if (thumbnails.some(t => this._isSub(t))) {
             this._closeRanks(thumbnailsBox, thumbnails, slots);
             this._reallocate(thumbnailsBox, thumbnails, slots);
@@ -156,7 +157,7 @@ export class SubWorkspaceVisuals {
         });
 
         if (thumbnailsBox._dropPlaceholderPos !== -1) {
-            const box = thumbnailsBox._dropPlaceholder.get_allocation_box();
+            const box = thumbnailsBox._dropPlaceholder.allocation.copy();
             box.x1 += this._placeholderShift;
             box.x2 += this._placeholderShift;
             thumbnailsBox._dropPlaceholder.allocate(box);

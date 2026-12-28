@@ -8,6 +8,7 @@ import * as Logger from './logger.js';
 import { afterWorkspaceSwitch, afterAnimations, beforeRedraw, monotonicNow } from './timing.js';
 import * as WindowState from './windowState.js';
 import { moveWindowToWorkspace } from './workspaceMove.js';
+import { ComputedLayouts } from './mosaicModel.js';
 import * as constants from './constants.js';
 import { TileZone } from './constants.js';
 import { isResizeGrabOp } from './grabOps.js';
@@ -283,23 +284,22 @@ export const ResizeHandler = GObject.registerClass({
         this._resizeOverflowWindow = null;
     }
 
-    onSizeChange = (_, win, mode) => {
+    onSizeChange = (_, win, mode, oldRect) => {
         const window = win.meta_window;
+        if (oldRect?.width > 0) WindowState.set(window, 'sizeChangeOrigin', oldRect.copy());
         if (mode === Meta.SizeChange.MONITOR_MOVE)
             this._markMonitorMove(window);
-        if (mode === Meta.SizeChange.FULLSCREEN || mode === Meta.SizeChange.MAXIMIZE)
-            this._ext.animationsManager?.releaseSizeClaim(window);
-        if (!this.windowingManager.isExcluded(window)) {
-            if (mode === Meta.SizeChange.FULLSCREEN || mode === Meta.SizeChange.MAXIMIZE) {
-                this.tryEnterSacred(window);
-            } else if (mode === Meta.SizeChange.UNMAXIMIZE || mode === Meta.SizeChange.UNFULLSCREEN) {
-                this.tryExitSacred(window);
-            }
-        }
+
+        const entersSacred = [Meta.SizeChange.FULLSCREEN, Meta.SizeChange.MAXIMIZE].includes(mode);
+        const exitsSacred = [Meta.SizeChange.UNFULLSCREEN, Meta.SizeChange.UNMAXIMIZE].includes(mode);
+        if (entersSacred) this._ext.animationsManager?.releaseSizeClaim(window);
+        if (this.windowingManager.isExcluded(window)) return;
+        if (entersSacred) this.tryEnterSacred(window);
+        else if (exitsSacred) this.tryExitSacred(window);
     };
 
-    // Isolates a maximized/fullscreen window to its own workspace, after a short
-    // debounce so a quick toggle back never even starts the move. Some apps'
+    // Isolates a maximized/fullscreen window to its own workspace, as soon as the
+    // client has drawn its new size so the growth and the move are one motion. Some apps'
     // fullscreen doesn't reliably trigger window_manager's size-change signal, so
     // this is also called from windowHandler's notify::fullscreen as a backup -
     // the pending flag below makes calling it twice for the same transition safe.
@@ -346,36 +346,45 @@ export const ResizeHandler = GObject.registerClass({
             return;
         }
 
-        Logger.log('[SACRED-ENTER] User entering sacred state - debouncing before moving to new workspace');
+        Logger.log('[SACRED-ENTER] User entering sacred state - moving once the client has its new size');
         WindowState.set(window, 'sacredEnterPending', true);
-
-        this._timeoutRegistry.add(constants.SACRED_ENTER_DEBOUNCE_MS, () => {
-            WindowState.remove(window, 'sacredEnterPending');
-
-            if (!isWindowAlive(window) || !this.windowingManager.isMaximizedOrFullscreen(window)) {
-                Logger.log(`[SACRED-ENTER] Window ${window.get_id()} already left sacred state - skipping isolation`);
-                return GLib.SOURCE_REMOVE;
-            }
-
-            const currentWorkspace = window.get_workspace();
-            const currentMonitor = window.get_monitor();
-            if (!currentWorkspace || this.windowingManager.getMosaicOccupants(currentWorkspace, currentMonitor).length <= 1) {
-                Logger.log(`[SACRED-ENTER] Window ${window.get_id()} workspace no longer occupied - skipping isolation`);
-                return GLib.SOURCE_REMOVE;
-            }
-
-            Logger.log('[SACRED-ENTER] Still in sacred state after debounce - moving to new workspace');
-
-            this.windowingManager.moveOversizedWindow(window).then((newWorkspace) => {
-                if (newWorkspace) {
-                    // The companion only holds that half because this window was tiled beside it.
-                    this.edgeTilingManager.releaseAutoTileDependents(window);
-                    this.edgeTilingManager.expandQuarterPartner(window);
-                    this.tilingManager.tileWorkspaceWindows(currentWorkspace, null, currentMonitor, false);
-                }
-            }).catch(e => Logger.error(`Sacred isolation failed: ${e}`));
+        this._timeoutRegistry.add(constants.SACRED_ENTER_MAX_WAIT_MS, () => {
+            this._isolateSacred(window);
             return GLib.SOURCE_REMOVE;
-        }, 'resizeHandler_sacredEnterDebounce');
+        }, 'resizeHandler_sacredEnterMaxWait');
+    }
+
+    // The new size and the timeout above can both end up here; the first one does the work.
+    _isolateSacred(window) {
+        if (!WindowState.get(window, 'sacredEnterPending')) return;
+        WindowState.remove(window, 'sacredEnterPending');
+
+        if (!isWindowAlive(window) || !this.windowingManager.isMaximizedOrFullscreen(window)) {
+            Logger.log(`[SACRED-ENTER] Window ${window.get_id()} already left sacred state - skipping isolation`);
+            return;
+        }
+
+        const workspace = window.get_workspace();
+        const monitor = window.get_monitor();
+        if (!workspace || this.windowingManager.getMosaicOccupants(workspace, monitor).length <= 1) {
+            Logger.log(`[SACRED-ENTER] Window ${window.get_id()} workspace no longer occupied - skipping isolation`);
+            return;
+        }
+
+        this.windowingManager.moveOversizedWindow(window, { growFrom: this._takeSizeChangeOrigin(window) }).then((newWorkspace) => {
+            if (newWorkspace) {
+                // The companion only holds that half because this window was tiled beside it.
+                this.edgeTilingManager.releaseAutoTileDependents(window);
+                this.edgeTilingManager.expandQuarterPartner(window);
+                this.tilingManager.tileWorkspaceWindows(workspace, null, monitor, false);
+            }
+        }).catch(e => Logger.error(`Sacred isolation failed: ${e}`));
+    }
+
+    _takeSizeChangeOrigin(window) {
+        const rect = WindowState.get(window, 'sizeChangeOrigin');
+        WindowState.remove(window, 'sizeChangeOrigin');
+        return rect;
     }
 
     // Mirrors tryEnterSacred: also called from windowHandler's notify::fullscreen
@@ -433,6 +442,7 @@ export const ResizeHandler = GObject.registerClass({
             return;
 
         this.handleUnmaximizeUndo(window, maxInfo);
+        WindowState.remove(window, 'sizeChangeOrigin');
         // It already has its restored size, so no size change will come to complete the return.
         const restore = WindowState.get(window, 'sacredRestore');
         if (restore) this.completeSacredReturn(window, restore.originWorkspace);
@@ -462,6 +472,7 @@ export const ResizeHandler = GObject.registerClass({
     onSizeChanged = (_, win) => {
         const window = win.meta_window;
         this._noteGrabSizeChange(window);
+        this._isolateSacred(window);
         // The latch is only false when no retile of ours is in flight; excluded windows never tile.
         if (this._sizeChanged || this.windowingManager.isExcluded(window)) return;
         if (this._isMidMonitorMove(window)) {
@@ -1026,24 +1037,23 @@ export const ResizeHandler = GObject.registerClass({
         const fitConfirmed = restore.fitConfirmed === true;
 
         moveWindowToWorkspace(window, originWorkspace, 'sacred-return');
-        originWorkspace.activate(global.get_current_time());
-        this.windowingManager.showWorkspaceSwitcher(originWorkspace, monitor);
-
         // prevent double-move
         WindowState.remove(window, 'sacredRestore');
 
+        // Laid out before it comes into view, so everyone is seen going straight to their place.
+        this._layOutReturn(window, originWorkspace, monitor, fitConfirmed);
+        this.windowingManager.transitions.resizeAcross(window, {
+            from: this._takeSizeChangeOrigin(window),
+            to: ComputedLayouts.get(window),
+        }, () => originWorkspace.activate_with_focus(window, global.get_current_time()));
+        this.windowingManager.showWorkspaceSwitcher(originWorkspace, monitor);
+
         afterWorkspaceSwitch(() => {
             if (!isWindowAlive(window) || !isWorkspaceAlive(originWorkspace, workspaceManager)) return;
-            Logger.log(`Triggering tiling in destination workspace ${originWorkspace.index()}`);
-            this.tilingManager.retileWithAllocation(originWorkspace, monitor, window, { keepOversized: fitConfirmed });
+            this._layOutReturn(window, originWorkspace, monitor, fitConfirmed);
             if (isWorkspaceAlive(oldWorkspace, workspaceManager)) {
                 this.tilingManager.tileWorkspaceWindows(oldWorkspace, null, monitor, true);
             }
-
-            // The exile dissolved whatever this window was paired with, so reclaiming
-            // its half (or its quarter) has to put that pairing back together.
-            this.edgeTilingManager.tryPairMosaicIntoOppositeHalf(window);
-            this.edgeTilingManager.tryRestoreQuarterPartner(window);
 
             // Same clamp protection as above, so this window doesn't get
             // rebalanced right after it just landed.
@@ -1057,6 +1067,16 @@ export const ResizeHandler = GObject.registerClass({
                 return GLib.SOURCE_REMOVE;
             }, 'resizeHandler_settleRestoreSacred');
         }, this._timeoutRegistry);
+    }
+
+    _layOutReturn(window, workspace, monitor, keepOversized) {
+        Logger.log(`Triggering tiling in destination workspace ${workspace.index()}`);
+        this.tilingManager.retileWithAllocation(workspace, monitor, window, { keepOversized });
+
+        // The exile dissolved whatever this window was paired with, so reclaiming
+        // its half (or its quarter) has to put that pairing back together.
+        this.edgeTilingManager.tryPairMosaicIntoOppositeHalf(window);
+        this.edgeTilingManager.tryRestoreQuarterPartner(window);
     }
 
     async handleUnmaximizeUndo(window, maxInfo) {

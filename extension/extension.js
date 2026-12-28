@@ -15,6 +15,7 @@ import * as WorkspaceAnimation from 'resource:///org/gnome/shell/ui/workspaceAni
 import * as Screenshot from 'resource:///org/gnome/shell/ui/screenshot.js';
 import * as WindowPreviewModule from 'resource:///org/gnome/shell/ui/windowPreview.js';
 
+import { SubWorkspaceTransitions } from './subWorkspaceTransitions.js';
 import { SubWorkspaceVisuals } from './subWorkspaceVisuals.js';
 import { WindowingManager } from './windowing.js';
 import * as constants from './constants.js';
@@ -348,6 +349,7 @@ export default class WindowMosaicExtension extends Extension {
 
         this._injectionManager = new InjectionManager();
         this._subWorkspaceVisuals = new SubWorkspaceVisuals(this.windowingManager.subWorkspaces, this._injectionManager);
+        this.windowingManager.transitions = new SubWorkspaceTransitions(this.windowingManager.subWorkspaces, this._injectionManager);
 
         // Hook the clone builder, not a constructor. The shell's classes use ES constructors,
         // so a replaced _init runs from super() before any group exists; that throws and
@@ -523,7 +525,7 @@ export default class WindowMosaicExtension extends Extension {
             };
         });
 
-        this._wmEventIds.push(global.window_manager.connect('size-change', (wm, win, mode) => this.resizeHandler.onSizeChange(wm, win, mode)));
+        this._wmEventIds.push(global.window_manager.connect('size-change', (wm, win, mode, oldRect) => this.resizeHandler.onSizeChange(wm, win, mode, oldRect)));
         this._wmEventIds.push(global.window_manager.connect('size-changed', (wm, win) => this.resizeHandler.onSizeChanged(wm, win)));
         this._displayEventIds.push(global.display.connect('window-created', (_, window) => this.windowHandler.onWindowCreated(window)));
         this._wmEventIds.push(global.window_manager.connect('destroy', (_, win) => this.windowHandler.onWindowDestroyed(win.meta_window)));
@@ -993,6 +995,7 @@ export default class WindowMosaicExtension extends Extension {
             this._injectionManager.clear();
             this._injectionManager = null;
             this._subWorkspaceVisuals?.destroy();
+            this.windowingManager?.transitions?.destroy();
             this._subWorkspaceVisuals = null;
         }
 

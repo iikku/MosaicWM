@@ -117,9 +117,9 @@ export const SACRED_RESTORE_SAFETY_TIMEOUT_MS = 1500;
 // re-enqueue if this window was just evaluated.
 export const DUPLICATE_EVALUATION_WINDOW_MS = 300;
 export const FOCUS_VERDICT_MAX_WAIT_MS = 400;
-// Delay this long after a maximize before isolating the window, so a quick maximize/unmaximize
-// toggle never begins the move.
-export const SACRED_ENTER_DEBOUNCE_MS = 200;
+// Isolating a maximized window waits for the client to draw its new size, but no longer than this:
+// some never confirm it.
+export const SACRED_ENTER_MAX_WAIT_MS = 300;
 
 // A window held over the overview shrinks to this, small enough to aim at a workspace with.
 export const OVERVIEW_DRAG_MAX_SIZE = 256;

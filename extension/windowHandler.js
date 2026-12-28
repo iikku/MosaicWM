@@ -955,7 +955,10 @@ export const WindowHandler = GObject.registerClass({
         WindowState.remove(window, 'lastEvaluatedAt');
         moveWindowToWorkspace(window, home, 'settle-home');
         if (wantsView) {
-            home.activate_with_focus(window, global.get_current_time());
+            // In its place before anyone sees it there, since home comes into view right away.
+            this.tilingManager.retileWithAllocation(home, monitor);
+            this.windowingManager.transitions.uncover(() =>
+                home.activate_with_focus(window, global.get_current_time()));
             this.windowingManager.showWorkspaceSwitcher(home, monitor);
         }
     }

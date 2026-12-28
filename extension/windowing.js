@@ -50,6 +50,7 @@ export const WindowingManager = GObject.registerClass({
 
         this.subWorkspaces = new SubWorkspaces();
         this.subWorkspaces.enableKeys();
+        this.transitions = null;
         this._activeWorkspaceChangedId = global.workspace_manager.connect(
             'active-workspace-changed', () => this.queueEmptiedCheck());
     }
@@ -220,6 +221,9 @@ export const WindowingManager = GObject.registerClass({
         const workspaceManager = global.workspace_manager;
         const workspace = workspaceManager.append_new_workspace(false, this.getTimestamp());
         workspaceManager.reorder_workspace(workspace, index);
+        // The shell only reserves the panel's space here before the next frame, and windows get
+        // their places on it before that.
+        Main.layoutManager._updateRegions();
         return workspace;
     }
 
@@ -332,6 +336,13 @@ export const WindowingManager = GObject.registerClass({
             ? this.subWorkspaces.homeOf(origin) : origin;
     }
 
+    // The window is already growing, so the view goes along at once and the others slide off below.
+    _growOnto(window, workspace, monitor, from) {
+        this.transitions.resizeAcross(window, { from, hold: true }, () =>
+            workspace.activate_with_focus(window, global.get_current_time()));
+        this.showWorkspaceSwitcher(workspace, monitor);
+    }
+
     moveOversizedWindow(window, options = { switchFocus: true }) {
         return new Promise(resolve => {
             const workspaceManager = global.workspace_manager;
@@ -365,6 +376,8 @@ export const WindowingManager = GObject.registerClass({
             const switchFocusRequested = options.switchFocus !== false;
 
             moveWindowToWorkspace(window, target_workspace, 'overflow');
+            if (isSacred && switchFocusRequested && previous_workspace.active)
+                this._growOnto(window, target_workspace, monitor, options.growFrom);
 
             this._timeoutRegistry.addIdle(() => {
                 const workspaceIndex = target_workspace.index();
@@ -378,7 +391,9 @@ export const WindowingManager = GObject.registerClass({
                 // with user-initiated navigation.
                 afterWorkspaceSwitch(() => {
                     const stillOnOrigin = global.workspace_manager.get_active_workspace() === previous_workspace;
-                    if (stillOnOrigin && switchFocusRequested) {
+                    // Restored in the meantime, the window is already back where it came from.
+                    const stillThere = isWindowAlive(window) && window.get_workspace() === target_workspace;
+                    if (stillOnOrigin && stillThere && switchFocusRequested) {
                         target_workspace.activate(global.get_current_time());
                         this.showWorkspaceSwitcher(target_workspace, monitor);
                     }
@@ -400,7 +415,7 @@ export const WindowingManager = GObject.registerClass({
 
                             this._timeoutRegistry.addIdle(() => {
                                 try {
-                                    if (!isWindowAlive(window)) {
+                                    if (!isWindowAlive(window) || window.get_workspace() !== target_workspace) {
                                         return;
                                     }
                                     const finalFrame = window.get_frame_rect();
