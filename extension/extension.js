@@ -195,8 +195,12 @@ export default class WindowMosaicExtension extends Extension {
         const nMonitors = global.display.get_n_monitors();
         for (let i = 0; i < nWorkspaces; i++) {
             const workspace = this._workspaceManager.get_workspace_by_index(i);
-            for (let j = 0; j < nMonitors; j++)
-                this.mosaicRenderer?.flushToWindows(workspace, j);
+            for (let j = 0; j < nMonitors; j++) {
+                // A resize often brings the pass along, but an arrival already at its slot and
+                // size changes nothing, and its siblings would stay where they were, under it.
+                if (this.mosaicRenderer?.flushToWindows(workspace, j) > 0)
+                    this.tilingManager.retileWithAllocation(workspace, j, null, { keepOversized: true });
+            }
         }
     }
 

@@ -31,7 +31,7 @@ export const ResizeHandler = GObject.registerClass({
         this._resizeDebounceTimeout = null;
         this._lastResizeWindow = null;
         this._lastResizeTime = 0;
-        this._lastTileTime = 0;
+        this._lastTileTimes = new WeakMap();
         this._manualResizeWindowId = null;
         this._resizeStart = null;
         this._pendingResizeTick = null;
@@ -845,12 +845,21 @@ export const ResizeHandler = GObject.registerClass({
         }
 
         // Throttle to avoid excessive calculations during smooth resizing
-        if (canFit && this._lastTileTime && (now - this._lastTileTime < constants.RESIZE_SETTLE_TILE_THROTTLE_MS)) {
+        if (canFit && this._isSettleThrottled(workspace, monitor, now)) {
             this._sizeChanged = false;
             return true;
         }
-        if (canFit) this._lastTileTime = now;
 
+        return false;
+    }
+
+    // Counted per mosaic: closing the overview settles several workspaces within a millisecond,
+    // and a pass over one of them lays out nothing on the others.
+    _isSettleThrottled(workspace, monitor, now) {
+        const times = this._lastTileTimes.get(workspace) ?? new Map();
+        if (now - (times.get(monitor) ?? -Infinity) < constants.RESIZE_SETTLE_TILE_THROTTLE_MS) return true;
+        times.set(monitor, now);
+        this._lastTileTimes.set(workspace, times);
         return false;
     }
 
@@ -954,7 +963,7 @@ export const ResizeHandler = GObject.registerClass({
         this._resizeGracePeriod = null;
         this._lastResizeWindow = null;
         this._lastResizeTime = 0;
-        this._lastTileTime = 0;
+        this._lastTileTimes = new WeakMap();
         this._constraintRebalanceQueued = false;
         this._constraintRebalanceCount = 0;
         this._ext = null;

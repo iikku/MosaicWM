@@ -93,7 +93,15 @@ export const WindowHandler = GObject.registerClass({
             || !this._ext.isMosaicEnabledForWorkspace(window.get_workspace())
             || (this.windowingManager.isMaximizedOrFullscreen(window) && !this._canSettleMaximized(window))
             || this.windowingManager.isExcludedByPolicy(window)
+            || this._arrivesOutOfSight(window)
             || !this._hasSiblings(window);
+    }
+
+    // On a workspace that isn't showing, the actor is unmapped and the entrance waits for a
+    // mapping only a new window gets. The window would stay invisible, and hold its siblings back.
+    _arrivesOutOfSight(window) {
+        const workspace = window.get_workspace();
+        return !!workspace && !workspace.active;
     }
 
     // A client restoring its own maximized state paints at monitor size before the

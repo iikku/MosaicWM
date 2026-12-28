@@ -102,10 +102,11 @@ export class MosaicRenderer {
     }
 
     // Applies the layout's existing decision rather than recomputing it, so the desktop lands on
-    // exactly the geometry the overview showed.
+    // exactly the geometry the overview showed. Returns how many windows were left for a tiling
+    // pass to move.
     flushToWindows(workspace, monitor) {
         const group = MosaicModel.store.groupFor(workspace.index(), monitor);
-        if (!group || group.size === 0) return;
+        if (!group || group.size === 0) return 0;
 
         const members = group.members().filter(member => isWindowAlive(member.window));
         const hasEntrance = members.some(member => WindowState.get(member.window, 'pendingFirstPlacement'));
@@ -122,7 +123,7 @@ export class MosaicRenderer {
             if (WindowState.get(member.window, 'pendingFirstPlacement')) {
                 this._animations.finishOverviewArrival(member.window, r);
             } else if (hasEntrance && !Main.overview.visible && !this._frameMatches(member.window, r)) {
-                // The pass queued behind this flush owns the push; committing the sibling here
+                // The pass that follows this flush owns the push; committing the sibling here
                 // would land it first and leave the entrance with nothing to animate.
                 deferred++;
                 continue;
@@ -132,6 +133,7 @@ export class MosaicRenderer {
             applied++;
         }
         Logger.log(`[FLUSH] Applied ${applied} region(s), ${deferred} deferred to reflow, to WS-${workspace.index()} monitor ${monitor}`);
+        return deferred;
     }
 
     _frameMatches(window, rect) {
