@@ -33,6 +33,7 @@ import { MosaicConstraints } from './mosaicConstraint.js';
 import { TimeoutRegistry, createDebounced, afterAnimations } from './timing.js';
 import { WindowHandler } from './windowHandler.js';
 import { DragHandler } from './dragHandler.js';
+import { OverviewDrag } from './overviewDrag.js';
 import { ResizeHandler } from './resizeHandler.js';
 import { MiniatureManager } from './miniature.js';
 import * as WindowState from './windowState.js';
@@ -303,6 +304,7 @@ export default class WindowMosaicExtension extends Extension {
 
         this.windowHandler = new WindowHandler(this);
         this.dragHandler = new DragHandler(this);
+        this.overviewDrag = new OverviewDrag(this);
         this.resizeHandler = new ResizeHandler(this);
 
         this.miniatureManager = new MiniatureManager();
@@ -1100,11 +1102,12 @@ export default class WindowMosaicExtension extends Extension {
     _destroyManagersAndClearRefs() {
         // Clean up handler classes before nulling shared refs, since their destroy()
         // reaches the timeout registry through the extension reference.
-        if (this.resizeHandler) this.resizeHandler.destroy();
-        if (this.dragHandler) this.dragHandler.destroy();
+        for (const handler of [this.resizeHandler, this.overviewDrag, this.dragHandler])
+            handler?.destroy();
         if (this.windowHandler?.destroy) this.windowHandler.destroy();
         this.windowHandler = null;
         this.dragHandler = null;
+        this.overviewDrag = null;
         this.resizeHandler = null;
 
         if (this.tilingManager) this.tilingManager.destroy();

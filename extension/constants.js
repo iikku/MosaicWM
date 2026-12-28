@@ -121,6 +121,10 @@ export const FOCUS_VERDICT_MAX_WAIT_MS = 400;
 // toggle never begins the move.
 export const SACRED_ENTER_DEBOUNCE_MS = 200;
 
+// A window held over the overview shrinks to this, small enough to aim at a workspace with.
+export const OVERVIEW_DRAG_MAX_SIZE = 256;
+export const OVERVIEW_DRAG_OPACITY = 224;
+
 export const ANIMATION_DIFF_THRESHOLD = 10;
 
 // Leeway for seeing a committed size as the ease's own echo; past it, the client picked the size

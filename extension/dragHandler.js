@@ -41,6 +41,8 @@ export const DragHandler = GObject.registerClass({
         this._suppressRestoreRetile = false;
         this._skipNextTiling = null;
         this._lastReorderMonitor = null;
+        this._suspendedWindow = null;
+        this._suspendedGrabOp = null;
     }
 
     get windowingManager() { return this._ext.windowingManager; }
@@ -115,6 +117,7 @@ export const DragHandler = GObject.registerClass({
         }
 
         this._currentGrabOp = grabpo;
+        this._ext.overviewDrag?.begin(window, grabpo);
         if (isResizeGrabOp(grabpo)) {
             this._ext.resizeHandler.onResizeBegin(window, grabpo);
         }
@@ -234,8 +237,63 @@ export const DragHandler = GObject.registerClass({
         this.reorderingManager.startDrag(window, monitor);
     }
 
+    // The overview takes over the pointer: nothing of the mosaic's own drag preview may keep
+    // running under it. The window stays grabbed, so no tiling pass moves it.
+    suspendDrag() {
+        const window = this._draggedWindow;
+        if (!window) return;
+
+        Logger.log(`Drag of ${window.get_id()} suspended`);
+        this._suspendedWindow = window;
+        this._suspendedGrabOp = this._currentGrabOp;
+        if (this._untileTimeout) this._clearUntileDelay();
+        this._disconnectDragListener(window);
+        this._finishMoveDragCleanup();
+        this.reorderingManager.stopDrag(window, true, true);
+    }
+
+    resumeDrag() {
+        const window = this._suspendedWindow;
+        const grabpo = this._suspendedGrabOp;
+        this._suspendedWindow = null;
+        this._suspendedGrabOp = null;
+        if (!window || !isWindowAlive(window) || this._currentGrabOp === null) return;
+
+        Logger.log(`Drag of ${window.get_id()} resumed`);
+        if (this._beginEdgeTileDrag(window, grabpo)) return;
+        this._maybeStartReorder(window, grabpo);
+    }
+
+    // The view stays where the drag began, even when that empties the workspace: the drop was
+    // made to clear room there.
+    _dropOnWorkspace(window, workspace) {
+        Logger.log(`Drop of ${window.get_id()} on WS-${workspace.index()} from the overview`);
+        this.tilingManager.setGrabbedWindow(null);
+        WindowState.set(window, 'keepOriginInView', true);
+        window.change_workspace(workspace);
+        this._finishMoveDragCleanup();
+    }
+
+    // Returns true when the overview was open and took the drop. Otherwise the window goes back to
+    // the mosaic it came from, through the ordinary end of a drag.
+    _dropFromOverview(window) {
+        const overviewDrag = this._ext.overviewDrag;
+        if (!overviewDrag) return false;
+
+        const workspace = overviewDrag.takeDropWorkspace();
+        overviewDrag.end();
+        this._suspendedWindow = null;
+        if (!workspace) return false;
+
+        this._grabSprite = null;
+        this._dropOnWorkspace(window, workspace);
+        return true;
+    }
+
     _grabOpEndHandler = (_display, window, grabpo) => {
         this._currentGrabOp = null;
+        if (this._dropFromOverview(window)) return;
+
         const target = window === this._draggedWindow && isMoveGrabOp(grabpo) &&
             !this._grabWasCancelled(window)
             ? this._readCurrentDragTarget() : null;

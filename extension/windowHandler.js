@@ -1477,6 +1477,8 @@ export const WindowHandler = GObject.registerClass({
         WindowState.set(window, 'removedTimestamp', now);
 
         const wasMovedByOverflow = WindowState.get(window, 'movedByOverflow');
+        const keepOriginInView = WindowState.get(window, 'keepOriginInView');
+        WindowState.remove(window, 'keepOriginInView');
 
         // Capture monitor at event time (window may move monitors during DnD)
         const removedMonitor = window.get_monitor();
@@ -1525,6 +1527,8 @@ export const WindowHandler = GObject.registerClass({
                     }
                     if (wasMovedByOverflow) {
                         Logger.log('_windowRemoved: Workspace empty but window was moved by overflow; skipping navigation');
+                    } else if (keepOriginInView) {
+                        Logger.log('_windowRemoved: Workspace emptied by a drop in the overview; staying on it');
                     } else {
                         Logger.log('_windowRemoved: Workspace truly empty, navigating away');
                         this._ext.windowingManager.renavigate(WORKSPACE, global.workspace_manager.get_active_workspace() === WORKSPACE, this._ext._lastVisitedWorkspace, MONITOR);

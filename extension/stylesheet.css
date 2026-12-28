@@ -20,3 +20,7 @@
 :edge-tiled .window-clone {
     border-radius: 0 !important;
 }
+
+.workspace-thumbnail.mosaicwm-drop-target {
+    background-color: st-transparentize(-st-accent-color, 0.4);
+}
