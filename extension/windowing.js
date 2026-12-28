@@ -42,6 +42,8 @@ export const WindowingManager = GObject.registerClass({
         // WeakMap<Workspace, Map<String, Window[]>>
         this._windowsCache = new WeakMap();
 
+        // Isolated workspace -> the one its sacred window came from
+        this._homeWorkspaces = new WeakMap();
         // Workspaces added on top of the user's fixed count -> their window-removed handler
         this._temporaryWorkspaces = new Map();
         this._activeWorkspaceChangedId = 0;
@@ -217,6 +219,18 @@ export const WindowingManager = GObject.registerClass({
         return targetWorkspace;
     }
 
+    // Only a sacred window has a home to return to, so a regular one landing here clears the record.
+    _recordHome(workspace, home, isSacred) {
+        if (isSacred) this._homeWorkspaces.set(workspace, home);
+        else this._homeWorkspaces.delete(workspace);
+    }
+
+    _homeOf(workspace) {
+        const home = this._homeWorkspaces.get(workspace);
+        if (home === workspace || !isWorkspaceAlive(home)) return null;
+        return home;
+    }
+
     // Nearest empty workspace, looking right before left.
     _findEmptyWorkspace(currentIndex, primaryOnly) {
         const workspaceManager = global.workspace_manager;
@@ -317,6 +331,7 @@ export const WindowingManager = GObject.registerClass({
             }
 
             const previous_workspace = window.get_workspace();
+            this._recordHome(target_workspace, previous_workspace, isSacred);
             const switchFocusRequested = options.switchFocus !== false;
 
             moveWindowToWorkspace(window, target_workspace, 'overflow');
@@ -525,7 +540,8 @@ export const WindowingManager = GObject.registerClass({
             const currentIndex = this._indexOfWorkspace(workspace);
             if (currentIndex < 0) return GLib.SOURCE_REMOVE;
 
-            const target = this._pickRenavigateTarget(workspace, currentIndex, lastVisitedIndex);
+            const target = this._homeOf(workspace) ??
+                this._pickRenavigateTarget(workspace, currentIndex, lastVisitedIndex);
 
             if (target && target.index() >= 0 && target.index() !== currentIndex) {
                 target.activate(this.getTimestamp());
@@ -649,6 +665,7 @@ export const WindowingManager = GObject.registerClass({
             global.workspace_manager.disconnect(this._activeWorkspaceChangedId);
             this._activeWorkspaceChangedId = 0;
         }
+        this._homeWorkspaces = new WeakMap();
         this._edgeTilingManager = null;
         this._animationsManager = null;
         this._tilingManager = null;
