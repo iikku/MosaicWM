@@ -29,6 +29,7 @@ export class SubWorkspaces {
         // Workspace -> { home }, one shared object per home and its sub-workspaces.
         this._groups = new WeakMap();
         this._overriddenKeys = [];
+        this.onChanged = null;
     }
 
     // The workspace itself, when it is nobody's sub-workspace.
@@ -56,14 +57,17 @@ export class SubWorkspaces {
     adopt(home, workspace) {
         this._groupOf(home).home = home;
         this._groups.set(workspace, this._groupOf(home));
+        this.onChanged?.();
     }
 
     promote(workspace) {
         this._groupOf(workspace).home = workspace;
+        this.onChanged?.();
     }
 
     release(workspace) {
         this._groups.delete(workspace);
+        this.onChanged?.();
     }
 
     // Once left empty it is an ordinary workspace again: GNOME may keep it as the spare last one.
