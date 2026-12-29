@@ -662,6 +662,7 @@ export const WindowHandler = GObject.registerClass({
                 return;
             // A producer or the verdict can resume this in the middle of a frame.
             await this._outsideFrame();
+            if (Main.overview.closing) await this._overviewClosed();
             let { window, workspace, monitor } = this._evaluationQueue.shift();
             WindowState.remove(window, 'pendingInQueue');
             WindowState.set(window, 'lastEvaluatedAt', monotonicNow());
@@ -698,6 +699,21 @@ export const WindowHandler = GObject.registerClass({
                 resolve();
                 return GLib.SOURCE_REMOVE;
             }, 'windowHandler_outsideFrame');
+        });
+    }
+
+    // Windows can't be moved until the overview is gone, so anything placed while it closes would
+    // jump at the end, and a workspace switch would cover the closing with a second motion.
+    _overviewClosed() {
+        return new Promise(resolve => {
+            const done = () => {
+                Main.overview.disconnectObject(this);
+                this._timeoutRegistry.addIdle(() => {
+                    resolve();
+                    return GLib.SOURCE_REMOVE;
+                }, 'windowHandler_overviewClosed');
+            };
+            Main.overview.connectObject('hidden', done, 'showing', done, this);
         });
     }
 
@@ -962,21 +978,21 @@ export const WindowHandler = GObject.registerClass({
     // A regular window never joins a maximized one. It goes home, and the view follows only a
     // window that got the focus: one opening by itself must not interrupt a video.
     _settleAtHome(window, workspace, monitor) {
-        const home = this.windowingManager.homeForRegular(workspace, monitor);
+        const place = this.windowingManager.placeForRegular(window, workspace, monitor, this._canYield(window));
         const wantsView = workspace.active &&
             (window.has_focus() || WindowState.get(window, 'focusVerdict') === 'queued');
-        Logger.log(`Window ${window.get_id()} settles at home on WS-${home.index()}, view follows: ${wantsView}`);
+        Logger.log(`Window ${window.get_id()} settles at home on WS-${place.index()}, view follows: ${wantsView}`);
 
         this.revealPendingEntrance(window);
-        // Its arrival at home is a new one, not the duplicate the queue would take it for.
-        WindowState.remove(window, 'lastEvaluatedAt');
-        moveWindowToWorkspace(window, home, 'settle-home');
+        // Everything is laid out once and before the view moves, so a second evaluation on arrival
+        // would only push the windows around again while they scroll into view.
+        WindowState.set(window, 'movedByOverflow', true);
+        moveWindowToWorkspace(window, place, 'settle-home');
+        this.tilingManager.retileWithAllocation(place, monitor, window);
         if (wantsView) {
-            // In its place before anyone sees it there, since home comes into view right away.
-            this.tilingManager.retileWithAllocation(home, monitor);
             this.windowingManager.transitions.uncover(() =>
-                home.activate_with_focus(window, global.get_current_time()));
-            this.windowingManager.showWorkspaceSwitcher(home, monitor);
+                place.activate_with_focus(window, global.get_current_time()));
+            this.windowingManager.showWorkspaceSwitcher(place, monitor);
         }
     }
 

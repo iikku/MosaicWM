@@ -250,6 +250,14 @@ export const WindowingManager = GObject.registerClass({
         return newHome;
     }
 
+    // Decided before the window moves, so it goes straight to where it stays.
+    placeForRegular(window, workspace, monitor, unused) {
+        const home = this.homeForRegular(workspace, monitor);
+        if (this._tilingManager.fitsAmong(window, home, monitor)) return home;
+        if (unused && this._tilingManager.fitsUnused(window, home, monitor)) return home;
+        return this._pickOverflowTarget(window, monitor, false, home);
+    }
+
     // Unmaximizing takes the window back to its home, so it counts as sent away from there.
     _rememberHome(window, home, monitor) {
         const previous = WindowState.get(window, 'maximizedUndoInfo');
@@ -320,8 +328,7 @@ export const WindowingManager = GObject.registerClass({
     }
 
     // A maximized window needs a sub-workspace to itself; an overflowing one can share.
-    _pickOverflowTarget(window, monitor, isSacred) {
-        const origin = window.get_workspace();
+    _pickOverflowTarget(window, monitor, isSacred, origin = window.get_workspace()) {
         const home = this.subWorkspaces.homeOf(origin);
         const shared = isSacred ? null : [home, ...this.subWorkspaces.subsOf(home)]
             .find(ws => ws !== origin && this._tilingManager?.fitsAmong(window, ws, monitor));
