@@ -24,10 +24,8 @@ export const DragHandler = GObject.registerClass({
         this._ext = extension;
 
         this._draggedWindow = null;
-        this._edgeTileGhostWindows = [];
         this._previewMiniaturizedWindows = [];
         this._miniatureCreatedId = 0;
-        this._dragMonitorId = null;
         this._currentZone = TileZone.NONE;
         this._dragPositionChangedId = 0;
         this._positionIdle = 0;
@@ -62,14 +60,6 @@ export const DragHandler = GObject.registerClass({
 
     isMoving(window) {
         return this._grabbedWindow === window && isMoveGrabOp(this._currentGrabOp);
-    }
-
-    clearGhostWindows() {
-        for (const win of this._edgeTileGhostWindows) {
-            const actor = win.get_compositor_private();
-            if (actor) actor.opacity = 255;
-        }
-        this._edgeTileGhostWindows = [];
     }
 
     _disconnectMiniatureCreated() {
@@ -366,7 +356,6 @@ export const DragHandler = GObject.registerClass({
         this.tilingManager.setGrabbedWindow(null);
         this._endReorderAndRetile(window, grabpo);
 
-        this.clearGhostWindows();
         this.drawingManager.hideTilePreview();
     }
 
@@ -445,7 +434,6 @@ export const DragHandler = GObject.registerClass({
 
     // The window retains whatever the mosaic held for it, namely where it originated.
     _abandonDrop() {
-        this.clearGhostWindows();
         this._restorePreviewMiniatures();
         this._skipNextTiling = null;
     }
@@ -458,7 +446,6 @@ export const DragHandler = GObject.registerClass({
 
         this.tilingManager.clearDragRemainingSpace();
 
-        this.clearGhostWindows();
         // Entries still listed here belong to a preview that never reached a tile.
         this._restorePreviewMiniatures();
         this._disconnectMiniatureCreated();
@@ -491,6 +478,7 @@ export const DragHandler = GObject.registerClass({
             !skipTiling)
         {
             afterAnimations(this.animationsManager, () => {
+                if (!isWindowAlive(window)) return;
                 // Under workspaces-only-on-primary, a window on a secondary monitor owns no
                 // workspace,
                 // yet it appears in each workspace's list.
@@ -575,8 +563,6 @@ export const DragHandler = GObject.registerClass({
         const remainingSpace = this.edgeTilingManager.calculateRemainingSpaceForZone(zone, workArea);
         this.tilingManager.setDragRemainingSpace(remainingSpace);
 
-        this.clearGhostWindows();
-
         const mosaicWindows = this.windowingManager.getMonitorWorkspaceWindows(workspace, monitor)
             .filter(w => w.get_id() !== this._draggedWindow.get_id() &&
                          !this.edgeTilingManager.isEdgeTiled(w));
@@ -620,7 +606,6 @@ export const DragHandler = GObject.registerClass({
         this.tilingManager.setDragRemainingSpace(null);
         this.tilingManager.setDragMiniaturizationAllowed(true);
 
-        this.clearGhostWindows();
         // Before the tile pass, so the layout finds them back at full size.
         this._restorePreviewMiniatures();
 
@@ -663,7 +648,6 @@ export const DragHandler = GObject.registerClass({
                 actor.set_translation(0, 0, 0);
             }
         }
-        this.clearGhostWindows();
         this._skipNextTiling = null;
         this._draggedWindow = null;
         this._currentZone = null;

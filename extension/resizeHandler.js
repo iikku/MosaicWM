@@ -29,7 +29,6 @@ export const ResizeHandler = GObject.registerClass({
         this._resizeOverflowWindow = null;
         this._resizeInOverflow = false;
         this._resizeGracePeriod = null;
-        this._resizeDebounceTimeout = null;
         this._lastResizeWindow = null;
         this._lastResizeTime = 0;
         this._lastTileTimes = new WeakMap();
@@ -38,6 +37,9 @@ export const ResizeHandler = GObject.registerClass({
         this._pendingResizeTick = null;
         this._resizeTickCancel = null;
         this._queueDeferredRetiles = [];
+        this._constraintRebalanceQueued = false;
+        this._constraintRebalanceCount = 0;
+        this._lastConstraintRebalance = 0;
     }
 
     get windowingManager() { return this._ext.windowingManager; }
@@ -56,7 +58,13 @@ export const ResizeHandler = GObject.registerClass({
         // Suppress rebalance during queue evaluation, since the queue handles its own overflow
         if (this._ext.windowHandler && this._ext.windowHandler.isEvaluatingQueue) return;
 
-        this._constraintRebalanceCount = (this._constraintRebalanceCount || 0) + 1;
+        // The cap only has to break one loop of clamps answering our own retiles; a clamp long
+        // after the last one is a new event.
+        const now = monotonicNow();
+        if (now - this._lastConstraintRebalance > constants.CONSTRAINT_REBALANCE_BURST_GAP_MS)
+            this._constraintRebalanceCount = 0;
+        this._lastConstraintRebalance = now;
+        this._constraintRebalanceCount++;
         if (this._constraintRebalanceCount > 3) {
             Logger.log('[SMART RESIZE] Max rebalance attempts reached, skipping');
             return;
@@ -197,11 +205,6 @@ export const ResizeHandler = GObject.registerClass({
 
         if (isEdgeTiled) {
             this._fixEdgeTiledSizesOnResizeEnd(window, tileState.zone, grabpo);
-        }
-
-        if (this._resizeDebounceTimeout) {
-            this._timeoutRegistry.remove(this._resizeDebounceTimeout);
-            this._resizeDebounceTimeout = null;
         }
 
         this._resizeGracePeriod = monotonicNow();
@@ -739,23 +742,25 @@ export const ResizeHandler = GObject.registerClass({
     }
 
     // The latch (_sizeChanged) blocks re-entry while our own tileWorkspaceWindows below
-    // fires more size-changes; every exit clears it.
+    // fires more size-changes.
     _retileAfterSizeChange(window) {
         this._sizeChanged = true;
+        try {
+            this._retileForNewSize(window);
+        } finally {
+            this._sizeChanged = false;
+        }
+    }
+
+    _retileForNewSize(window) {
         const workspace = window.get_workspace();
         const monitor = window.get_monitor();
 
-        if (WindowState.get(window, 'movedByOverflow')) {
-            this._sizeChanged = false;
-            return;
-        }
+        if (WindowState.get(window, 'movedByOverflow')) return;
 
         if (!this.windowingManager.isMaximizedOrFullscreen(window)) {
             const windowId = window.get_id();
-            if (this._isGrabSiblingEcho(windowId)) {
-                this._sizeChanged = false;
-                return;
-            }
+            if (this._isGrabSiblingEcho(windowId)) return;
 
             const isManualResize = this._currentGrabOp && isResizeGrabOp(this._currentGrabOp);
             const resizeNow = monotonicNow();
@@ -766,7 +771,6 @@ export const ResizeHandler = GObject.registerClass({
 
             if (isActiveResize) {
                 this._scheduleResizeTick(window, workspace, monitor);
-                this._sizeChanged = false;
                 return;
             }
 
@@ -774,7 +778,6 @@ export const ResizeHandler = GObject.registerClass({
         }
 
         this.tilingManager.measureEvent('resize-settle', () => this.tilingManager.retileWithAllocation(workspace, monitor, null, { keepOversized: true }));
-        this._sizeChanged = false;
     }
 
     // One retile per frame: every size-changed landing before the next repaint collapses
@@ -802,11 +805,6 @@ export const ResizeHandler = GObject.registerClass({
     }
 
     _retileDuringActiveResize(window, workspace, monitor) {
-        if (this._resizeDebounceTimeout) {
-            this._timeoutRegistry.remove(this._resizeDebounceTimeout);
-            this._resizeDebounceTimeout = null;
-        }
-
         // Fits means fits once everyone else gives way along their own axis, not at today's sizes.
         const canFit = !this.tilingManager.retileWithAllocation(workspace, monitor, null, { dryRun: true }).overflow;
         const mosaicWindows = this.windowingManager.getMonitorWorkspaceWindows(workspace, monitor)
@@ -863,7 +861,6 @@ export const ResizeHandler = GObject.registerClass({
         const now = monotonicNow();
 
         if (this._settledResizeShouldSkip(window, now)) {
-            this._sizeChanged = false;
             return true;
         }
 
@@ -871,7 +868,6 @@ export const ResizeHandler = GObject.registerClass({
         // so a client growing in the meantime has to be laid out once the queue is done.
         if (this._ext.windowHandler?.isEvaluatingQueue) {
             this._deferUntilQueueDrains(workspace, monitor);
-            this._sizeChanged = false;
             return true;
         }
 
@@ -881,7 +877,6 @@ export const ResizeHandler = GObject.registerClass({
 
         // Throttle to avoid excessive calculations during smooth resizing
         if (canFit && this._isSettleThrottled(workspace, monitor, now)) {
-            this._sizeChanged = false;
             return true;
         }
 
@@ -963,12 +958,10 @@ export const ResizeHandler = GObject.registerClass({
     // Returns true when the window was ejected (or the attempt was aborted), so the caller stops.
     _ejectOversizedOnResize(window, workspace, monitor) {
         if (WindowState.get(window, 'waitingForGeometry') || !WindowState.get(window, 'geometryReady')) {
-            this._sizeChanged = false;
             return true;
         }
 
         if (this._ext.windowHandler && this._ext.windowHandler.isWorkspaceLocked(workspace)) {
-            this._sizeChanged = false;
             return true;
         }
 
@@ -980,15 +973,10 @@ export const ResizeHandler = GObject.registerClass({
             }
         });
         this._resizeOverflowWindow = null;
-        this._sizeChanged = false;
         return true;
     }
 
     destroy() {
-        if (this._resizeDebounceTimeout) {
-            this._timeoutRegistry.remove(this._resizeDebounceTimeout);
-            this._resizeDebounceTimeout = null;
-        }
         this._cancelResizeTick();
         this._queueDeferredRetiles = [];
         this._manualResizeWindowId = null;
@@ -1151,7 +1139,6 @@ export const ResizeHandler = GObject.registerClass({
     }
 
     _deferSacredReturn(window, originWorkspace, preMaxSize) {
-
         window.unmaximize();
         WindowState.set(window, 'unmaximizing', true);
         WindowState.set(window, 'isConstrainedByMosaic', true);
