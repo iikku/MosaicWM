@@ -33,8 +33,7 @@ export const WindowHandler = GObject.registerClass({
         this._evaluationQueue = [];
         this._isEvaluatingQueue = false;
 
-        this._overflowInProgress = false;
-        this._windowSignals = new WeakMap(); // WeakMap so signal IDs are released when the window is GC'd
+        this._windowSignals = new Map(); // Iterable, so teardown reaches every window; 'unmanaged' drops the entry
         this._readinessWaiters = new Set();
         this._focusVerdictWatches = new Map(); // window -> { ids, timeoutId, waiter }
 
@@ -65,6 +64,10 @@ export const WindowHandler = GObject.registerClass({
     // Some windows aren't identifiable at map time (wm_class can arrive seconds
     // late), so retry the gate whenever the relevant state changes.
     _awaitWindowReadiness(window, tryProceed) {
+        this._awaitWindow(window, ['notify::wm-class', 'size-changed', 'notify::minimized'], tryProceed);
+    }
+
+    _awaitWindow(window, signals, tryProceed) {
         const waiter = { window, ids: [] };
         const finish = () => {
             for (const id of waiter.ids) window.disconnect(id);
@@ -78,10 +81,11 @@ export const WindowHandler = GObject.registerClass({
             }
             if (tryProceed()) finish();
         };
-        for (const signal of ['notify::wm-class', 'size-changed', 'notify::minimized'])
+        for (const signal of signals)
             waiter.ids.push(window.connect(signal, retry));
         waiter.ids.push(window.connect('unmanaged', finish));
         this._readinessWaiters.add(waiter);
+        return finish;
     }
 
     // Claiming the entrance hides the actor and cancels Mutter's open animation,
@@ -267,6 +271,10 @@ export const WindowHandler = GObject.registerClass({
         }
     }
 
+    disconnectAllWindowSignals() {
+        for (const window of [...this._windowSignals.keys()]) this.disconnectWindowSignals(window);
+    }
+
     disconnectWindowSignals(window) {
         const ids = this._windowSignals.get(window);
         if (ids) {
@@ -382,19 +390,12 @@ export const WindowHandler = GObject.registerClass({
             return;
         }
 
-        let sizeId = null;
-        let unmanagedId = null;
-        const disconnect = () => {
-            if (sizeId) win.disconnect(sizeId);
-            if (unmanagedId) win.disconnect(unmanagedId);
-            sizeId = unmanagedId = null;
-        };
-
-        sizeId = win.connect('size-changed', () => {
-            disconnect();
+        // Tiling moves the frame and fires size-changed again, so stop listening first.
+        const stop = this._awaitWindow(win, ['size-changed'], () => {
+            stop();
             this._captureAndTile(win, label);
+            return true;
         });
-        unmanagedId = win.connect('unmanaged', disconnect);
     }
 
     _captureAndTile(win, label) {
@@ -458,6 +459,7 @@ export const WindowHandler = GObject.registerClass({
             Logger.log(`Window ${windowId} became included; treating as new window arrival`);
 
             this._timeoutRegistry.add(constants.RETILE_DELAY_MS, () => {
+                if (!isWindowAlive(window) || this.windowingManager.isExcluded(window)) return GLib.SOURCE_REMOVE;
                 const workArea = this.edgeTilingManager.calculateRemainingSpace(workspace, monitor);
                 if (!workArea) {
                     Logger.log('WindowHandler: Skipped include - invalid workArea');
@@ -600,7 +602,7 @@ export const WindowHandler = GObject.registerClass({
 
             if (managedWindows.length === 0) {
                 // Skip if overflow is in progress; window is being moved and will arrive soon
-                if (this._overflowInProgress) {
+                if (this._ext._overflowInProgress) {
                     Logger.log('Workspace is empty but overflow in progress; skipping navigation');
                     return;
                 }
@@ -1198,7 +1200,7 @@ export const WindowHandler = GObject.registerClass({
                     this._ext.animationsManager.runDeferredEntrance(window);
                 } else {
                     this._whenMapped(actor, () => {
-                        if (isWindowAlive(window)) this._ext.animationsManager.runDeferredEntrance(window);
+                        if (isWindowAlive(window)) this._ext.animationsManager?.runDeferredEntrance(window);
                     });
                 }
             }
@@ -1212,6 +1214,8 @@ export const WindowHandler = GObject.registerClass({
                 processed = true;
 
                 if (signalId && !actor.is_destroyed() && GObject.signal_handler_is_connected(actor, signalId)) actor.disconnect(signalId);
+                // Mapped after disable(); this handler no longer owns any window.
+                if (this._ext.windowHandler !== this) return;
                 if (timeoutId) this._timeoutRegistry.remove(timeoutId);
 
                 // Placement can unmaximize in place; the notify handler has to see that flip.
@@ -1412,9 +1416,6 @@ export const WindowHandler = GObject.registerClass({
         // deferred entrance once the actor is actually mapped.
         if (!this.shouldSkipSlideIn(window)) {
             WindowState.set(window, 'pendingFirstPlacement', true);
-            // The overview reports visible through its whole exit animation, so this also
-            // marks windows that map while it is closing.
-            if (Main.overview.visible) WindowState.set(window, 'overviewArrival', true);
             const actor = window.get_compositor_private();
             // onWindowCreated races independently and may have already started (or
             // queued) the real entrance ease by the time this runs. Resetting opacity
@@ -1607,14 +1608,7 @@ export const WindowHandler = GObject.registerClass({
                         Logger.log('_windowRemoved: Workspace already destroyed, skipping navigation');
                         return GLib.SOURCE_REMOVE;
                     }
-                    if (wasMovedByOverflow) {
-                        Logger.log('_windowRemoved: Workspace empty but window was moved by overflow; skipping navigation');
-                    } else if (keepOriginInView && !this.windowingManager.subWorkspaces.isSub(WORKSPACE)) {
-                        Logger.log('_windowRemoved: Workspace emptied by a drop in the overview; staying on it');
-                    } else {
-                        Logger.log('_windowRemoved: Workspace truly empty, navigating away');
-                        this._ext.windowingManager.renavigate(WORKSPACE, global.workspace_manager.get_active_workspace() === WORKSPACE, this._ext._lastVisitedWorkspace, MONITOR);
-                    }
+                    this._leaveEmptied(WORKSPACE, MONITOR, { wasMovedByOverflow, keepOriginInView });
 
                     WindowState.remove(window, 'sacredRestore');
                 }
@@ -1622,6 +1616,19 @@ export const WindowHandler = GObject.registerClass({
 
             return GLib.SOURCE_REMOVE;
         });
+    }
+
+    _leaveEmptied(workspace, monitor, { wasMovedByOverflow, keepOriginInView }) {
+        if (wasMovedByOverflow || this._ext._overflowInProgress) {
+            Logger.log('_windowRemoved: Workspace empty but an overflow is moving windows; skipping navigation');
+            return;
+        }
+        if (keepOriginInView && !this.windowingManager.subWorkspaces.isSub(workspace)) {
+            Logger.log('_windowRemoved: Workspace emptied by a drop in the overview; staying on it');
+            return;
+        }
+        Logger.log('_windowRemoved: Workspace truly empty, navigating away');
+        this.windowingManager.renavigate(workspace, workspace.active, this._ext._lastVisitedWorkspace, monitor);
     }
 
     waitForGeometry(WINDOW, WORKSPACE, MONITOR, isInternalMove = false) {
