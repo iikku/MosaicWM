@@ -106,11 +106,7 @@ export const DragHandler = GObject.registerClass({
         this._grabSprite = sprite;
         this._grabStartRect = isMoveGrabOp(grabpo) ? window.get_frame_rect() : null;
         this._grabMovedAway = false;
-        // Keyboard-driven grabs (Alt+F8 resize, Alt+Tab+move) skip the click overlay
-        // entirely, so a miniature could otherwise be manipulated without ever restoring.
-        if (WindowState.get(window, WindowState.IS_MINIATURE)) {
-            this._ext.miniatureManager?.restoreMiniature(window, null);
-        }
+        this._restoreGrabbedMiniature(window);
 
         this._currentGrabOp = grabpo;
         this._grabbedWindow = window;
@@ -129,6 +125,13 @@ export const DragHandler = GObject.registerClass({
         this._beginKeyboardMoveTracking(window, grabpo);
         this._maybeStartReorder(window, grabpo);
     };
+
+    // Keyboard-driven grabs (Alt+F8 resize, Alt+Tab+move) skip the click overlay entirely, so a
+    // miniature could otherwise be manipulated without ever restoring.
+    _restoreGrabbedMiniature(window) {
+        if (!WindowState.get(window, WindowState.IS_MINIATURE) || WindowState.get(window, WindowState.MINIATURE_DRAG)) return;
+        this._ext.miniatureManager?.restoreMiniature(window, null);
+    }
 
     // Returns true when this took over the grab (mosaic off for the workspace, or the window
     // was edge-tiled and its removal drives the drag), so the caller should back out.
@@ -291,6 +294,7 @@ export const DragHandler = GObject.registerClass({
     _grabOpEndHandler = (_display, window, grabpo) => {
         this._currentGrabOp = null;
         this._grabbedWindow = null;
+        this._ext.miniatureManager?.endMove(window);
         const grabWorkspace = this._grabWorkspace;
         this._grabWorkspace = null;
         this._endGrab(window, grabpo);
@@ -484,7 +488,9 @@ export const DragHandler = GObject.registerClass({
                 // yet it appears in each workspace's list.
                 const workspace = window.get_workspace() ?? global.workspace_manager.get_active_workspace();
                 const monitor = window.get_monitor();
-                this.tilingManager.tileWorkspaceWindows(workspace, window, monitor, false);
+                // As the reference it would be brought back to full size.
+                const reference = WindowState.get(window, WindowState.IS_MINIATURE) ? null : window;
+                this.tilingManager.tileWorkspaceWindows(workspace, reference, monitor, false);
 
                 // The drag crossed monitors; the siblings it abandoned still keep its slot open.
                 // onWindowLeftMonitor keeps the source here

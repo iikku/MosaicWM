@@ -16,6 +16,8 @@ import { MosaicConstraints } from './mosaicConstraint.js';
 import { rectOf } from './mosaicTileGroup.js';
 import {
     IS_MINIATURE,
+    MINIATURE_DRAG,
+    MINIATURE_FOCUS_HEIR,
     MINIATURE_ANIM_KIND,
     MINIATURE_SCALE,
     MINIATURE_TARGET_POS,
@@ -2462,7 +2464,7 @@ export const TilingManager = GObject.registerClass({
             return;
         }
 
-        if (WindowState.get(window, IS_MINIATURE)) {
+        if (WindowState.get(window, IS_MINIATURE) && !WindowState.get(window, MINIATURE_DRAG)) {
             this._animateMiniatureRegion(window, tx, ty, region, orient, ctx);
             return;
         }
@@ -2533,7 +2535,7 @@ export const TilingManager = GObject.registerClass({
 
         if (this._extension._timeoutRegistry) {
             this._extension._timeoutRegistry.add(constants.ANIMATION_DURATION_MS + 100, () => {
-                this._extension.windowHandler.unlockWorkspace(workspace);
+                this._extension?.windowHandler.unlockWorkspace(workspace);
             }, 'unlockWorkspace');
         } else {
             this._extension.windowHandler.unlockWorkspace(workspace);
@@ -3490,7 +3492,9 @@ export const TilingManager = GObject.registerClass({
     _focusOwnerId(pool) {
         const queued = pool.find(w => this._isArrivalPending(w) &&
             WindowState.get(w, 'focusVerdict') === 'queued' && !w.has_focus());
-        return queued?.get_id() ?? global.display.get_focus_window()?.get_id() ?? null;
+        const focused = global.display.get_focus_window();
+        const heir = focused && WindowState.get(focused, MINIATURE_FOCUS_HEIR);
+        return (queued ?? (isWindowAlive(heir) ? heir : focused))?.get_id() ?? null;
     }
 
     _isCappedParticipant(w, reference, focusId) {
@@ -4136,6 +4140,7 @@ class WindowDescriptor {
     }
 
     _drawResting(window, x, y) {
+        if (WindowState.get(window, MINIATURE_DRAG)) return;
         if (WindowState.get(window, IS_MINIATURE)) {
             this._applyMiniatureResting(window, x, y);
             return;

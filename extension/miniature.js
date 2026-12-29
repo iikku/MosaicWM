@@ -5,13 +5,16 @@ import GObject from 'gi://GObject';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import Clutter from 'gi://Clutter';
+import Graphene from 'gi://Graphene';
 import Meta from 'gi://Meta';
-import Shell from 'gi://Shell';
+import St from 'gi://St';
 
 import * as Logger from './logger.js';
 import * as constants from './constants.js';
 import * as WindowState from './windowState.js';
 import { getSlowDownFactor } from './timing.js';
+import { MosaicConstraints } from './mosaicConstraint.js';
+import { isWindowAlive } from './liveness.js';
 import { REFLOW_EASE } from './easing.js';
 import {
     IS_MINIATURE,
@@ -22,6 +25,8 @@ import {
     MINIATURE_EXT_TOP,
     MINIATURE_SCREENSHOT_PAUSE,
     ANIMATING_MINIATURE,
+    MINIATURE_DRAG,
+    MINIATURE_FOCUS_HEIR,
     MINIATURE_OVERLAY,
     MINIATURE_ANIM_KIND,
 } from './windowState.js';
@@ -118,7 +123,7 @@ export function animateMiniatureToTarget(actor, window, scale, targetX, targetY,
 
 // Mutter may clear actor transforms (workspace switch, sync_window_geometry) with no
 // signals; this effect applies miniature transforms each frame at paint time, and
-// locks the click overlay to the actor's live frame rect so icon and frame cannot drift.
+// locks the click overlay to the actor's live frame rect so the two cannot drift.
 const MiniatureEnforceEffect = GObject.registerClass({
     GTypeName: 'MosaicMiniatureEnforceEffect',
 }, class MiniatureEnforceEffect extends Clutter.Effect {
@@ -182,21 +187,30 @@ const MiniatureEnforceEffect = GObject.registerClass({
     }
 });
 
+// The button and modifier that move any window from anywhere on it.
+function startsMove(event) {
+    const mods = Meta.prefs_get_mouse_button_mods();
+    if (mods === 0 || event.get_button() !== Clutter.BUTTON_PRIMARY) return false;
+
+    // The preference names Super itself, an event only the modifier it's mapped to.
+    let state = event.get_state();
+    if (state & Clutter.ModifierType.MOD4_MASK) state |= Clutter.ModifierType.SUPER_MASK;
+    return (state & mods) === mods;
+}
+
 const MiniatureClickOverlay = GObject.registerClass({
     GTypeName: 'MosaicMiniatureClickOverlay',
-}, class MiniatureClickOverlay extends Clutter.Actor {
+}, class MiniatureClickOverlay extends St.Widget {
     _init(window, miniatureManager) {
         const { width, height } = getMiniatureSize(window);
 
         // MINIATURE_TARGET_POS names the frame's destination, and preSize is its size, so the box
-        // wants no shadow-extent shift. An offset would place the centered icon away from the
-        // Overview preview's own center, which follows the frame.
+        // wants no shadow-extent shift.
         const tgt = WindowState.get(window, MINIATURE_TARGET_POS);
 
         super._init({
             reactive: true,
-            // The icon child would take on zero opacity, and this actor paints nothing regardless.
-            opacity: 255,
+            track_hover: true,
             layout_manager: new Clutter.BinLayout(),
             x: tgt.x,
             y: tgt.y,
@@ -207,25 +221,8 @@ const MiniatureClickOverlay = GObject.registerClass({
         this._window = window;
         this._miniatureManager = miniatureManager;
         this._destroyed = false;
-        this._iconSuppressReasons = new Set();
-        this._iconDelayId = 0;
         this._hoverRestId = 0;
-
-        // Some dialogs/XWayland clients lack an app; the overlay remains usable as a click target.
-        const app = Shell.WindowTracker.get_default().get_window_app(window);
-        this._icon = null;
-        if (app) {
-            this._icon = app.create_icon_texture(constants.MINIATURE_ICON_SIZE_PX);
-            this._icon.add_style_class_name('window-icon');
-            this._icon.add_style_class_name('icon-dropshadow');
-            this._icon.set({
-                reactive: false,
-                opacity: 0,
-                x_align: Clutter.ActorAlign.CENTER,
-                y_align: Clutter.ActorAlign.CENTER,
-            });
-            this.add_child(this._icon);
-        }
+        this._closeButton = this._addCloseButton();
 
         // Reflect window actor visibility so the reactive overlay can't be picked from other
         // workspaces at the same screen position.
@@ -240,8 +237,10 @@ const MiniatureClickOverlay = GObject.registerClass({
             Logger.log(`[MINIATURE] Click overlay clicked for ${window.get_id()}`);
             this._miniatureManager.restoreMiniature(window, null);
         };
-        this.connect('button-press-event', () => {
-            restore();
+        this.connect('button-press-event', (_actor, event) => {
+            // The button acts on the release and lets the press through to here.
+            if (this._closeButton.hover) return Clutter.EVENT_PROPAGATE;
+            if (!startsMove(event) || !this._miniatureManager.beginMove(window, event)) restore();
             return Clutter.EVENT_STOP;
         });
         // A tap never arrives at this window_group sibling as an emulated button press, and
@@ -266,8 +265,44 @@ const MiniatureClickOverlay = GObject.registerClass({
         });
     }
 
+    // Clicking anywhere else brings the window back, so closing it needs a target of its own.
+    _addCloseButton() {
+        const button = new St.Button({
+            style_class: 'window-close mosaicwm-miniature-close',
+            icon_name: 'preview-close-symbolic',
+            visible: false, // a tap has no hover, so the corner stays part of the thumbnail
+            opacity: 0,
+            x_expand: true,
+            y_expand: true,
+            x_align: Clutter.ActorAlign.END,
+            y_align: Clutter.ActorAlign.START,
+        });
+        button.connect('clicked', () => this._window.delete(global.get_current_time()));
+        this.add_child(button);
+        this.connect('notify::hover', () => this._syncCloseButton());
+        return button;
+    }
+
+    _syncCloseButton() {
+        if (this._destroyed) return;
+        const shown = this.hover && this._window.can_close();
+        if (shown) this._closeButton.show();
+        this._closeButton.ease({
+            opacity: shown ? 255 : 0,
+            duration: constants.MINIATURE_CLOSE_FADE_MS,
+            mode: Clutter.AnimationMode.EASE_OUT_QUAD,
+            onComplete: () => {
+                this._closeButton.visible = shown;
+            },
+        });
+    }
+
     _onHover() {
         if (this._destroyed) return;
+        if (this._closeButton.hover) {
+            this._cancelHoverRest();
+            return;
+        }
         if (!this._miniatureManager.isHoverFocusEnabled()) return;
 
         if (!this._miniatureManager.waitsForPointerRest()) {
@@ -301,96 +336,15 @@ const MiniatureClickOverlay = GObject.registerClass({
         this._hoverRestId = 0;
     }
 
-    // set_size takes hold on the next layout pass, so a size ease leaves BinLayout's centered icon
-    // a frame behind; the translation closes that gap per paint.
     alignToFrame(x, y, width, height) {
         if (this._destroyed) return;
         this.set_position(x, y);
         this.set_size(width, height);
-        if (!this._icon) return;
-        const [allocW, allocH] = this.allocation.get_size();
-        this._icon.set_translation((width - allocW) / 2, (height - allocH) / 2, 0);
-    }
-
-    showIcon(duration) {
-        if (this._destroyed || !this._icon) return;
-        if (this._iconSuppressReasons.size > 0) return;
-        this._icon.remove_transition('opacity');
-        if (duration <= 0) {
-            this._icon.opacity = 255;
-            return;
-        }
-        this._icon.ease({
-            opacity: 255,
-            duration,
-            mode: Clutter.AnimationMode.EASE_OUT_QUAD,
-        });
-    }
-
-    // The enforce effect moves the icon with the frame; only the delayed fade belongs to us.
-    flyIconIn(duration) {
-        if (this._destroyed || !this._icon) return;
-        this._cancelIconDelay();
-        this._icon.remove_all_transitions();
-
-        if (duration <= 0) {
-            this.showIcon(0);
-            return;
-        }
-
-        this._icon.opacity = 0;
-        const fadeDelay = Math.round(duration * constants.MINIATURE_ICON_FADE_START);
-        this._iconDelayId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, fadeDelay, () => {
-            this._iconDelayId = 0;
-            this.showIcon(duration - fadeDelay);
-            return GLib.SOURCE_REMOVE;
-        });
-    }
-
-    _cancelIconDelay() {
-        if (!this._iconDelayId) return;
-        GLib.source_remove(this._iconDelayId);
-        this._iconDelayId = 0;
-    }
-
-    hideIcon() {
-        if (this._destroyed || !this._icon) return;
-        this._cancelIconDelay();
-        this._icon.remove_all_transitions();
-        this._icon.opacity = 0;
-    }
-
-    // Record the requester rather than a single flag (overview + screenshot can both want it gone).
-    setIconSuppressed(reason, suppressed) {
-        if (suppressed) this._iconSuppressReasons.add(reason);
-        else this._iconSuppressReasons.delete(reason);
-
-        if (this._iconSuppressReasons.size > 0) this.hideIcon();
-        else this.showIcon(0);
-    }
-
-    fadeOutAndDestroy(duration) {
-        if (this._destroyed) return;
-        this.reactive = false;
-        this._cancelHoverRest();
-        this._cancelIconDelay();
-        if (!this._icon || this._icon.opacity === 0 || duration <= 0) {
-            this.destroy();
-            return;
-        }
-        this._icon.remove_all_transitions();
-        this._icon.ease({
-            opacity: 0,
-            duration,
-            mode: Clutter.AnimationMode.EASE_OUT_QUAD,
-            onStopped: () => this.destroy(),
-        });
     }
 
     destroy() {
         this._destroyed = true;
         this._cancelHoverRest();
-        this._cancelIconDelay();
         super.destroy();
     }
 });
@@ -407,7 +361,6 @@ export const MiniatureManager = GObject.registerClass({
         this._miniatureWindows = new Map();
         this._timeoutRegistry = null;
         this._animationsManager = null;
-        this._overviewActive = false;
         this._wmPrefs = new Gio.Settings({ schema_id: 'org.gnome.desktop.wm.preferences' });
         this._mutterSettings = new Gio.Settings({ schema_id: 'org.gnome.mutter' });
     }
@@ -484,7 +437,6 @@ export const MiniatureManager = GObject.registerClass({
             onStopped: () => this._finishMiniatureAnim(window, windowActor),
         });
 
-        return animDuration;
     }
 
     _animateMiniatureFresh(window, windowActor, ctx) {
@@ -517,7 +469,6 @@ export const MiniatureManager = GObject.registerClass({
             onStopped: () => this._finishMiniatureAnim(window, windowActor),
         });
 
-        return animDuration;
     }
 
     createMiniature(window, region, forcedPreSize = null, { animate = true } = {}) {
@@ -531,16 +482,15 @@ export const MiniatureManager = GObject.registerClass({
 
         this._storeMiniatureState(window, windowActor, { scale, extLeft, extTop, targetX, targetY });
 
-        let fadeDuration = 0;
 
         if (animate) {
             const ctx = { scale, targetX, targetY, extLeft, extTop, actorBefore_x, actorBefore_y };
             WindowState.set(window, ANIMATING_MINIATURE, true);
 
             if (WindowState.get(window, MINIATURE_ANIM_KIND) === 'restore') {
-                fadeDuration = this._animateMiniatureFromRestore(window, windowActor, ctx);
+                this._animateMiniatureFromRestore(window, windowActor, ctx);
             } else {
-                fadeDuration = this._animateMiniatureFresh(window, windowActor, ctx);
+                this._animateMiniatureFresh(window, windowActor, ctx);
             }
         } else {
             // Instant: write transforms synchronously so the overview's frozen slot (already set to
@@ -555,7 +505,7 @@ export const MiniatureManager = GObject.registerClass({
         this._miniatureWindows.set(window.get_id(), window);
         this.emit('miniature-created', window);
 
-        this._attachMiniatureOverlay(window, windowActor, fadeDuration, animate);
+        this._attachMiniatureOverlay(window, windowActor);
 
         Logger.log(`[MINIATURE] Created miniature for ${window.get_id()}, scale=${scale.toFixed(4)}`);
         return true;
@@ -621,19 +571,16 @@ export const MiniatureManager = GObject.registerClass({
         WindowState.set(window, 'miniatureJustMiniaturizedTimeoutId', timeoutId);
     }
 
-    _attachMiniatureOverlay(window, windowActor, fadeDuration, animate) {
+    _attachMiniatureOverlay(window, windowActor) {
         const overlay = new MiniatureClickOverlay(window, this);
         global.window_group.insert_child_above(overlay, windowActor);
         WindowState.set(window, MINIATURE_OVERLAY, overlay);
-
-        overlay.flyIconIn(animate ? fadeDuration : 0);
-        if (this._overviewActive) overlay.setIconSuppressed('overview', true);
     }
 
     // Further shrinks an already-miniaturized window in place: same actor, same overlay, only a
     // smaller scale. No-op if it isn't a miniature right now.
     reshrinkMiniature(window, region) {
-        if (!WindowState.get(window, IS_MINIATURE)) return false;
+        if (!WindowState.get(window, IS_MINIATURE) || WindowState.get(window, MINIATURE_DRAG)) return false;
 
         const windowActor = window.get_compositor_private();
         if (!windowActor) return false;
@@ -689,6 +636,61 @@ export const MiniatureManager = GObject.registerClass({
         return true;
     }
 
+    // Mutter's own move of the hidden full-size frame does the dragging, so drops, edge zones and
+    // the overview work as for any window; the miniature keeps to the middle of that frame.
+    beginMove(window, event) {
+        const target = WindowState.get(window, MINIATURE_TARGET_POS);
+        const actor = window.get_compositor_private();
+        if (!target || !actor || !window.allows_move()) return false;
+
+        const size = getMiniatureSize(window);
+        const { width, height } = window.get_frame_rect();
+        const offset = { x: Math.round((width - size.width) / 2), y: Math.round((height - size.height) / 2) };
+
+        this._stopTranslationTakeover(window);
+        WindowState.remove(window, MINIATURE_ANIM_KIND);
+        WindowState.remove(window, ANIMATING_MINIATURE);
+        applyMiniatureActorState(actor, WindowState.get(window, MINIATURE_SCALE), target.x, target.y);
+
+        const drag = { actor, signalId: 0, focused: global.display.focus_window };
+        WindowState.set(window, MINIATURE_DRAG, drag);
+        MosaicConstraints.commitRegion(window, { x: target.x - offset.x, y: target.y - offset.y, width, height });
+        // Not left to the paint effect alone: with the old transform the actor can land off-screen,
+        // where nothing paints it and so nothing corrects it.
+        drag.signalId = actor.connect('notify::position', () => {
+            const frame = window.get_frame_rect();
+            const place = { x: frame.x + offset.x, y: frame.y + offset.y };
+            WindowState.set(window, MINIATURE_TARGET_POS, place);
+            const { tx, ty } = frameTranslation(actor, actor.scale_x, place.x, place.y);
+            actor.set_translation(tx, ty, 0);
+        });
+
+        const sprite = global.stage.context.get_backend().get_sprite(global.stage, event);
+        const [x, y] = event.get_coords();
+        const started = window.begin_grab_op(Meta.GrabOp.MOVING_UNCONSTRAINED, sprite, event.get_time(),
+            new Graphene.Point({ x, y }));
+        if (!started) this.endMove(window);
+        return true;
+    }
+
+    // From here on the layout owns its place again and takes it from where it was let go.
+    endMove(window) {
+        const drag = WindowState.get(window, MINIATURE_DRAG);
+        if (!drag) return;
+        WindowState.remove(window, MINIATURE_DRAG);
+        if (drag.signalId && !drag.actor.is_destroyed()) drag.actor.disconnect(drag.signalId);
+
+        // The grab focused it, and the layout brings a focused miniature back to full size. Mutter
+        // refuses to hand the focus on until the grab is really over, so the layout is told first.
+        if (!window.has_focus() || !drag.focused || !isWindowAlive(drag.focused)) return;
+        WindowState.set(window, MINIATURE_FOCUS_HEIR, drag.focused);
+        this._timeoutRegistry?.addIdle(() => {
+            if (window.has_focus() && isWindowAlive(drag.focused) && WindowState.get(window, MINIATURE_FOCUS_HEIR))
+                drag.focused.focus(global.get_current_time());
+            return GLib.SOURCE_REMOVE;
+        }, 'miniature_returnFocus');
+    }
+
     // Every size reader scales from PRE_MINIATURE_SIZE, so following a late frame or the desktop
     // leaves layout and overview disagreeing. Returns whether anything moved.
     refitToFrame(window) {
@@ -725,9 +727,10 @@ export const MiniatureManager = GObject.registerClass({
         const frame = window.get_frame_rect();
         Logger.log(`[MINIATURE] restoreMiniature START ${window.get_id()} (${window.get_wm_class?.() ?? '?'}): frame=(${frame.x},${frame.y} ${frame.width}x${frame.height}) scale=${sc.toFixed(4)}`);
 
+        this.endMove(window);
         WindowState.remove(window, IS_MINIATURE);
 
-        this._fadeMiniatureOverlay(window);
+        this._dropMiniatureOverlay(window);
 
         if (windowActor) {
             this._animateRestore(window, windowActor, { sc, tgt, activate });
@@ -743,12 +746,12 @@ export const MiniatureManager = GObject.registerClass({
         return true;
     }
 
-    // Drop from state first so tiling stops finding it during icon fade-out.
-    _fadeMiniatureOverlay(window) {
+    // Drop from state first so tiling stops finding it while it goes.
+    _dropMiniatureOverlay(window) {
         const overlay = WindowState.get(window, MINIATURE_OVERLAY);
         if (!overlay) return;
         WindowState.remove(window, MINIATURE_OVERLAY);
-        overlay.fadeOutAndDestroy(Math.ceil(constants.MINIATURE_ICON_FADE_OUT_MS * getSlowDownFactor()));
+        overlay.destroy();
     }
 
     _removeEnforceEffect(windowActor) {
@@ -1000,6 +1003,7 @@ export const MiniatureManager = GObject.registerClass({
 
     _clearMiniatureState(window) {
         WindowState.remove(window, ANIMATING_MINIATURE);
+        WindowState.remove(window, MINIATURE_FOCUS_HEIR);
         WindowState.remove(window, MINIATURE_SCALE);
         WindowState.remove(window, PRE_MINIATURE_SIZE);
         WindowState.remove(window, MINIATURE_TARGET_POS);
@@ -1018,6 +1022,7 @@ export const MiniatureManager = GObject.registerClass({
     destroyMiniature(window) {
         const windowActor = window.get_compositor_private();
 
+        this.endMove(window);
         WindowState.remove(window, IS_MINIATURE);
 
         // Reactive actor left orphaned would capture clicks on a dead window.
@@ -1045,12 +1050,6 @@ export const MiniatureManager = GObject.registerClass({
         }
     }
 
-    setOverviewActive(active) {
-        this._overviewActive = active;
-        for (const window of this._miniatureWindows.values())
-            WindowState.get(window, MINIATURE_OVERLAY)?.setIconSuppressed('overview', active);
-    }
-
     restoreAllMiniatures() {
         const windows = global.display.get_tab_list(Meta.TabList.NORMAL, null)
             .filter(w => WindowState.get(w, IS_MINIATURE));
@@ -1075,7 +1074,6 @@ export const MiniatureManager = GObject.registerClass({
             const actor = window.get_compositor_private();
             if (!actor) continue;
             WindowState.set(window, MINIATURE_SCREENSHOT_PAUSE, true);
-            WindowState.get(window, MINIATURE_OVERLAY)?.setIconSuppressed('screenshot', true);
             actor.set_pivot_point(0, 0);
             actor.set_scale(1, 1);
             actor.set_translation(0, 0, 0);
@@ -1087,7 +1085,6 @@ export const MiniatureManager = GObject.registerClass({
             .filter(w => WindowState.get(w, MINIATURE_SCREENSHOT_PAUSE));
         for (const window of windows) {
             WindowState.remove(window, MINIATURE_SCREENSHOT_PAUSE);
-            WindowState.get(window, MINIATURE_OVERLAY)?.setIconSuppressed('screenshot', false);
             if (!WindowState.get(window, IS_MINIATURE)) continue;
 
             const actor = window.get_compositor_private();

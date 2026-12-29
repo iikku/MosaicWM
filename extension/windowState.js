@@ -41,6 +41,10 @@ export const MINIATURE_TARGET_POS = 'miniatureTargetPos';
 export const MINIATURE_EXT_LEFT = 'miniatureExtLeft';
 export const MINIATURE_EXT_TOP = 'miniatureExtTop';
 export const MINIATURE_SCREENSHOT_PAUSE = 'miniatureScreenshotPause';
+// Set while the user drags a miniature around: the pointer owns its place, whatever the layout says.
+export const MINIATURE_DRAG = 'miniatureDrag';
+// The window getting the focus back from a miniature that was only moved.
+export const MINIATURE_FOCUS_HEIR = 'miniatureFocusHeir';
 export const ANIMATING_MINIATURE = 'animatingMiniature';
 export const MINIATURE_OVERLAY = 'miniatureOverlay';
 export const MINIATURE_ANIM_KIND = 'miniatureAnimKind';

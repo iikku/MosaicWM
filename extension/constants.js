@@ -171,11 +171,9 @@ export const RESTORE_THUMBNAIL_SHRINK_STEP_PX = 4;
 // Below this much less movement, a shrink costs more than it buys: the thumbnails visibly lose
 // size for a layout that looks the same.
 export const RESTORE_SHRINK_MIN_GAIN_PX = 50;
-export const MINIATURE_ICON_SIZE_PX = 64;     // Same size the Overview uses, so the icon can hand off without resizing
-export const MINIATURE_ICON_FADE_START = 0.5;  // Point in the icon's flight where it starts fading in; a fraction since an interrupted restore shortens the flight
-export const MINIATURE_ICON_FADE_OUT_MS = 90;  // Window is growing back underneath, so the icon has to clear out fast
 export const MINIATURE_ANIM_MS = 250;
 export const MINIATURE_FOCUS_GUARD_MS = 500;  // Block hover restore right after miniaturizing, since the pointer is still resting there
+export const MINIATURE_CLOSE_FADE_MS = 100; // Close button in and out, as quick as the overview's own
 export const MINIATURE_HOVER_REST_MS = 300;  // How long the pointer must rest on a miniature before focus-follows-mouse restores it
 export const DND_MINIATURE_RESTORE_DELAY_MS = 400;  // Dwell time over a miniature before a DnD hover triggers restore
 
