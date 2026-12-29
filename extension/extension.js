@@ -15,6 +15,7 @@ import * as WorkspaceAnimation from 'resource:///org/gnome/shell/ui/workspaceAni
 import * as Screenshot from 'resource:///org/gnome/shell/ui/screenshot.js';
 import * as WindowPreviewModule from 'resource:///org/gnome/shell/ui/windowPreview.js';
 
+import { Homecoming } from './homecoming.js';
 import { SubWorkspaceTransitions } from './subWorkspaceTransitions.js';
 import { SubWorkspaceVisuals } from './subWorkspaceVisuals.js';
 import { WindowingManager } from './windowing.js';
@@ -349,6 +350,7 @@ export default class WindowMosaicExtension extends Extension {
 
         this._injectionManager = new InjectionManager();
         this._subWorkspaceVisuals = new SubWorkspaceVisuals(this.windowingManager.subWorkspaces, this._injectionManager);
+        this.windowingManager.homecoming = new Homecoming(this);
         this.windowingManager.transitions = new SubWorkspaceTransitions(this.windowingManager.subWorkspaces, this._injectionManager);
 
         // Hook the clone builder, not a constructor. The shell's classes use ES constructors,
@@ -557,6 +559,7 @@ export default class WindowMosaicExtension extends Extension {
             Logger.log('[FLUSH] triggered by hidden');
             this._flushMosaicToWindows();
             this.mosaicRenderer?.clearOverviewLayouts();
+            this.windowingManager.homecoming?.queue();
         });
 
         this._workspaceManEventIds.push(global.workspace_manager.connect('active-workspace-changed', this._workspaceSwitchedHandler));
@@ -996,6 +999,7 @@ export default class WindowMosaicExtension extends Extension {
             this._injectionManager = null;
             this._subWorkspaceVisuals?.destroy();
             this.windowingManager?.transitions?.destroy();
+            this.windowingManager?.homecoming?.destroy();
             this._subWorkspaceVisuals = null;
         }
 

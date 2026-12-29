@@ -126,6 +126,11 @@ export const OVERVIEW_DRAG_MAX_SIZE = 256;
 export const OVERVIEW_DRAG_OPACITY = 224;
 
 // Longer than the safety timeout of a window on its way back from being maximized
+// How long a change has to settle before overflowed windows are tried at home again.
+export const HOMECOMING_DELAY_MS = 400;
+// Overflowing again this soon after coming home means the return itself was wrong.
+export const HOMECOMING_BOUNCE_US = 3_000_000;
+
 export const EMPTY_HOME_GRACE_MS = 2500;
 
 export const ANIMATION_DIFF_THRESHOLD = 10;

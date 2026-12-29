@@ -51,6 +51,7 @@ export const WindowingManager = GObject.registerClass({
         this.subWorkspaces = new SubWorkspaces();
         this.subWorkspaces.enableKeys();
         this.transitions = null;
+        this.homecoming = null;
         this._activeWorkspaceChangedId = global.workspace_manager.connect(
             'active-workspace-changed', () => this.queueEmptiedCheck());
     }
@@ -298,6 +299,7 @@ export const WindowingManager = GObject.registerClass({
             this.subWorkspaces.releaseEmptied();
             this._handOverEmptiedHomes();
             this._removeEmptyTemporaryWorkspaces();
+            this.homecoming?.queue();
             return GLib.SOURCE_REMOVE;
         }, 'windowing_emptiedCheck', GLib.PRIORITY_LOW);
     }
@@ -320,10 +322,11 @@ export const WindowingManager = GObject.registerClass({
     // A maximized window needs a sub-workspace to itself; an overflowing one can share.
     _pickOverflowTarget(window, monitor, isSacred) {
         const origin = window.get_workspace();
-        const shared = isSacred ? null : this.subWorkspaces.subsOf(this.subWorkspaces.homeOf(origin))
-            .find(ws => ws !== origin && this._tilingManager?.canFitWindow(window, ws, monitor));
+        const home = this.subWorkspaces.homeOf(origin);
+        const shared = isSacred ? null : [home, ...this.subWorkspaces.subsOf(home)]
+            .find(ws => ws !== origin && this._tilingManager?.fitsAmong(window, ws, monitor));
         if (shared) {
-            Logger.log(`[PLACEMENT] Window fits in sub-workspace WS-${shared.index()}`);
+            Logger.log(`[PLACEMENT] Window fits on WS-${shared.index()}, in the same group`);
             return shared;
         }
         return this.createOrReuseAdjacentWorkspace(origin);
@@ -360,6 +363,7 @@ export const WindowingManager = GObject.registerClass({
             Logger.log(`moveOversizedWindow: origin=${currentIndex}`);
 
             const isSacred = this.isMaximizedOrFullscreen(window);
+            if (!isSacred) this.homecoming?.noteOverflow(window, window.get_workspace());
             const target_workspace = this._pickOverflowTarget(window, monitor, isSacred);
 
             // A sacred exile always leaves the undo data behind, whether the debounce

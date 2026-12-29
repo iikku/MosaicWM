@@ -447,6 +447,7 @@ export const WindowHandler = GObject.registerClass({
             // Exclusion arriving after opacity=0 was set (e.g. always-on-top
             // toggled mid-entrance) strands the actor invisible; reveal now.
             this.revealPendingEntrance(window);
+            this.windowingManager.homecoming?.queue();
 
             this._timeoutRegistry.add(constants.RETILE_DELAY_MS, () => {
                 this.tilingManager.measureEvent('exclude', () =>
@@ -609,6 +610,10 @@ export const WindowHandler = GObject.registerClass({
         }
     }
 
+    get isEvaluating() {
+        return this._isEvaluatingQueue;
+    }
+
     enqueueWindowForEvaluation(window, workspace, monitor) {
         const windowId = window.get_id();
         if (this._evaluationQueue.some(entry => entry.window.get_id() === windowId)) {
@@ -643,15 +648,12 @@ export const WindowHandler = GObject.registerClass({
         }
 
         this._isEvaluatingQueue = true;
-        // lastOverflowWorkspace cascades a batch's overflow; overflowedWorkspaces caps that
-        // cascade so it can't loop forever.
         const state = {
             lastOverflowWorkspace: null,
             // Only a move from batch start counts as a user switch: a batch spanning
             // workspaces (monitor re-plug) has no expected workspace to compare against.
             batchActiveWorkspace: this.windowingManager.getWorkspace(),
         };
-        const overflowedWorkspaces = new Set();
 
         while (this._evaluationQueue.length > 0) {
             // Still queued while it waits, so a second producer's enqueue dedupes against it.
@@ -674,10 +676,10 @@ export const WindowHandler = GObject.registerClass({
 
             const resolved = this._resolveQueueItemWorkspace(window, workspace);
             if (resolved.skip) continue;
-            workspace = this._applyQueueCascade(window, resolved.workspace, arrivedFromDnD, state, overflowedWorkspaces);
+            workspace = this._followUserSwitch(window, resolved.workspace, arrivedFromDnD, state);
 
             Logger.log(`Evaluating queued window ${window.get_id()} on WS-${workspace.index()} (remaining: ${this._evaluationQueue.length})`);
-            await this._evaluateQueuedWindowFit(window, workspace, monitor, arrivedFromDnD, state, overflowedWorkspaces);
+            await this._evaluateQueuedWindowFit(window, workspace, monitor, arrivedFromDnD, state);
 
             WindowState.remove(window, 'arrivalPending');
             await this._queueSettleDelay();
@@ -777,9 +779,8 @@ export const WindowHandler = GObject.registerClass({
         return { skip: true };
     }
 
-    // Pick the workspace to evaluate on: follow a manual user switch (which wins over any
-    // in-flight cascade), else keep cascading this batch's overflow. Returns that workspace.
-    _applyQueueCascade(window, workspace, arrivedFromDnD, state, overflowedWorkspaces) {
+    // The workspace to evaluate on: where the window is, or where the user went meanwhile.
+    _followUserSwitch(window, workspace, arrivedFromDnD, state) {
         const activeWorkspace = this.windowingManager.getWorkspace();
 
         // A drop is a destination the user chose, so "they navigated away" doesn't apply; without
@@ -790,40 +791,21 @@ export const WindowHandler = GObject.registerClass({
             activeWorkspace.index() !== state.batchActiveWorkspace.index()) {
             Logger.log(`Evaluation queue: User switched to WS-${activeWorkspace.index()} during processing (batch started on WS-${state.batchActiveWorkspace.index()}) - following user`);
             state.lastOverflowWorkspace = null;
-            overflowedWorkspaces.clear();
             moveWindowToWorkspace(window, activeWorkspace, 'queue-follow-user');
             return activeWorkspace;
         }
 
-        if (state.lastOverflowWorkspace && state.lastOverflowWorkspace !== workspace) {
-            return this._cascadeToOverflow(window, workspace, state, overflowedWorkspaces);
-        }
         return workspace;
     }
 
-    _cascadeToOverflow(window, workspace, state, overflowedWorkspaces) {
-        // Stop cascading once the overflow destination itself failed, or it loops.
-        if (overflowedWorkspaces.has(state.lastOverflowWorkspace.index())) {
-            Logger.log(`Evaluation queue: overflow destination WS-${state.lastOverflowWorkspace.index()} already failed - stopping cascade, window ${window.get_id()} stays on WS-${workspace.index()}`);
-            state.lastOverflowWorkspace = null;
-            return workspace;
-        }
-
-        const dest = state.lastOverflowWorkspace;
-        Logger.log(`Evaluation queue: cascading window ${window.get_id()} to overflow destination WS-${dest.index()}`);
-        if (window.get_workspace() !== dest) {
-            WindowState.set(window, 'movedByOverflow', true);
-            moveWindowToWorkspace(window, dest, 'queue-overflow');
-        }
-        return dest;
-    }
-
-    async _evaluateQueuedWindowFit(window, workspace, monitor, arrivedFromDnD, state, overflowedWorkspaces) {
+    async _evaluateQueuedWindowFit(window, workspace, monitor, arrivedFromDnD, state) {
         try {
             const resultWorkspace = await this._ensureWindowFits(window, workspace, monitor, arrivedFromDnD);
             if (resultWorkspace && resultWorkspace.index() !== workspace.index()) {
-                overflowedWorkspaces.add(workspace.index());
                 state.lastOverflowWorkspace = resultWorkspace;
+                // The view went along with the overflow, which is not the user leaving. The rest of
+                // the batch still gets its own try where it opened.
+                state.batchActiveWorkspace = this.windowingManager.getWorkspace();
             }
 
             const managedWindows = this.windowingManager.getMonitorWorkspaceWindows(workspace, monitor)
@@ -886,13 +868,21 @@ export const WindowHandler = GObject.registerClass({
         const targetSize = WindowState.get(window, 'targetRestoredSize');
         return await this.tilingManager.measureEvent('open', () => {
             const fits = !this.tilingManager.retileWithAllocation(workspace, monitor, window, { dryRun: true, overrideSize: targetSize }).overflow;
-            if (!fits) {
+            // One of several opened at once, and another one got the focus: it can be a thumbnail.
+            if (!fits && this._canYield(window) && this.tilingManager.fitsUnused(window, workspace, monitor)) {
+                Logger.log(`Window ${window.get_id()} fits as one that is not in use`);
+                WindowState.remove(window, 'arrivalPending');
+            } else if (!fits) {
                 Logger.log('Window does not fit even with every sibling at its floor; applying Overflow logic');
                 return this.windowingManager.moveOversizedWindow(window);
             }
             this.tilingManager.retileWithAllocation(workspace, monitor);
             return workspace;
         });
+    }
+
+    _canYield(window) {
+        return !window.has_focus() && WindowState.get(window, 'focusVerdict') !== 'queued';
     }
 
     _ensureFitsBlocked(window, workspace) {

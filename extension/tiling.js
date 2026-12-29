@@ -175,6 +175,8 @@ export const TilingManager = GObject.registerClass({
         this._perfDepth = 0;
 
         this._allocationCandidateSize = null;
+        // Says which windows a probe lets shrink to a thumbnail, though they would normally be spared.
+        this._yields = null;
         // One slot per workspace and monitor area; a single shared slot gets evicted by every other
         // monitor's pass and the next one re-searches with whatever MRU focus left behind.
         this._allocationMemos = new WeakMap();
@@ -1477,7 +1479,6 @@ export const TilingManager = GObject.registerClass({
     }
 
     // Simulations (allocation probes) skip stability scoring for performance.
-    // canFitWindow runs before _prepareTilePass takes the snapshot, so it ranks nothing either.
     _ranksOrders(overflow, isSimulation) {
         return overflow || (!!this._positionSnapshot && !isSimulation);
     }
@@ -2263,9 +2264,17 @@ export const TilingManager = GObject.registerClass({
         return { overflow, layoutWidth: maxRowWidth, layoutHeight: totalHeight };
     }
 
+    // Until its first evaluation a new window has no size to trust, and counting it at whatever
+    // frame it has now can push out a window there is room for. Its own turn is still to come.
+    _isStillOpening(window) {
+        return this._isArrivalPending(window) && !WindowState.get(window, 'geometryReady') &&
+            !WindowState.get(window, 'lastEvaluatedAt');
+    }
+
     _eligibleTileWindows(workspace, monitor, window, excludeFromTiling) {
         let meta_windows = this._windowingManager.getMonitorWorkspaceWindows(workspace, monitor)
             .filter(w => !this._windowingManager.isExcluded(w))
+            .filter(w => w === window || !this._isStillOpening(w))
             .filter(w => !WindowState.get(w, 'pendingInQueue') && !WindowState.get(w, 'awaitingRestoredSize'));
 
         if (window && excludeFromTiling) {
@@ -2763,9 +2772,10 @@ export const TilingManager = GObject.registerClass({
         this._pinnedRolesUnchanged = pin.roles === roles;
     }
 
-    // A single window never overflows; a maximized/fullscreen sibling always forces it.
-    _determineOverflow(tile_info, workspace_windows, reference) {
-        if (workspace_windows.length <= 1) return false;
+    // A single window never overflows; a maximized/fullscreen sibling always forces it. A dry run's
+    // candidate counts too, though it isn't on the workspace yet.
+    _determineOverflow(tile_info, workspace_windows, windows, reference) {
+        if (Math.max(workspace_windows.length, windows.length) <= 1) return false;
         if (this._holdsSacredWindow(workspace_windows, reference)) return true;
         return tile_info.overflow;
     }
@@ -2892,7 +2902,7 @@ export const TilingManager = GObject.registerClass({
         let tile_info = this._tile(windows, tileArea, dryRun);
         this._activePinnedShape = null;
         this._activePinnedVertical = null;
-        const overflow = this._determineOverflow(tile_info, workspace_windows, reference_meta_window);
+        const overflow = this._determineOverflow(tile_info, workspace_windows, windows, reference_meta_window);
 
         if (dryRun) return this._dryRunResult(overflow, workspace);
 
@@ -3198,45 +3208,6 @@ export const TilingManager = GObject.registerClass({
             (_monitor < 0 || _monitor >= global.display.get_n_monitors());
     }
 
-    canFitWindow(window, workspace, monitor, relaxed = false, overrideSize = null) {
-        if (this._extension && !this._extension.isMosaicEnabledForWorkspace(workspace)) {
-            Logger.log('canFitWindow: Workspace has mosaic disabled - always fits');
-            return true;
-        }
-
-        Logger.log(`canFitWindow: Checking if window can fit in workspace ${workspace.index()} (relaxed=${relaxed})`);
-
-        // Excluded windows (Always on Top, Sticky) coexist with sacred windows and don't participating in tiling.
-        if (this._windowingManager.isExcluded(window)) {
-            Logger.log('canFitWindow: Window is excluded - always fits (not tiled)');
-            return true;
-        }
-
-        const verdict = this._sacredIsolationVerdict(window, workspace, monitor);
-        if (verdict !== 'continue') return verdict === 'fits';
-
-        const working_info = this._getWorkingInfo(workspace, window, monitor);
-        if (!working_info) {
-            Logger.log('canFitWindow: No working info - cannot fit');
-            return false;
-        }
-        if (this._hasMaximizedWindow(working_info.meta_windows)) {
-            Logger.log('canFitWindow: Workspace has maximized window - cannot fit');
-            return false;
-        }
-
-        const fit = this._availableFitSpace(window, workspace, monitor, working_info.work_area);
-        if (!fit) return false;
-
-        const windows = working_info.windows.filter(w => !fit.edgeTiledIds.includes(w.id));
-        // targetSmartResizeSize takes priority: preferredSize holds the pre-resize original, which would falsely report overflow.
-        this._resolveExistingDescriptorSizes(windows, workspace.list_windows());
-
-        this._placeCandidateDescriptor(window, windows, overrideSize);
-
-        return !this._tile(windows, fit.space, relaxed).overflow;
-    }
-
     _placeCandidateDescriptor(window, windows, overrideSize) {
         const newWindowId = window.get_id();
         if (windows.some(w => w.id === newWindowId)) {
@@ -3254,58 +3225,18 @@ export const TilingManager = GObject.registerClass({
 
         if (this._windowingManager.isMaximizedOrFullscreen(window)) {
             if (otherWindows.length > 0) {
-                Logger.log(`canFitWindow: Incoming window is sacred but workspace ${workspace.index()} is occupied - blocked`);
+                Logger.log(`fitsAmong: Incoming window is sacred but workspace ${workspace.index()} is occupied - blocked`);
                 return 'blocked';
             }
-            Logger.log('canFitWindow: Window is sacred and workspace is empty - fits');
+            Logger.log('fitsAmong: Window is sacred and workspace is empty - fits');
             return 'fits';
         }
 
         if (otherWindows.some(w => this._windowingManager.isMaximizedOrFullscreen(w))) {
-            Logger.log(`canFitWindow: Incoming normal window blocked - workspace ${workspace.index()} has a sacred window`);
+            Logger.log(`fitsAmong: Incoming normal window blocked - workspace ${workspace.index()} has a sacred window`);
             return 'blocked';
         }
         return 'continue';
-    }
-
-    _hasMaximizedWindow(metaWindows) {
-        return metaWindows.some(w => this._windowingManager.isMaximizedOrFullscreen(w));
-    }
-
-    // Space left for the incoming window after existing edge tiles, plus the ids to exclude
-    // from the layout. Returns null when both sides are snapped (nothing fits).
-    _availableFitSpace(window, workspace, monitor, workArea) {
-        const edgeTiledWindows = this._edgeTilingManager
-            ? this._edgeTilingManager.getEdgeTiledWindows(workspace, monitor) : [];
-        const edgeTiledIds = edgeTiledWindows.map(s => s.window.get_id());
-
-        if (edgeTiledWindows.length === 0) return { space: workArea, edgeTiledIds };
-
-        const sides = new Set(
-            edgeTiledWindows
-                .filter(w => w.window.get_id() !== window.get_id())
-                .map(w => ZONE_SIDE[w.zone])
-        );
-        if (sides.has('left') && sides.has('right')) {
-            Logger.log('canFitWindow: Workspace fully occupied by edge tiles - cannot fit');
-            return null;
-        }
-
-        const space = this._edgeTilingManager.calculateRemainingSpace(workspace, monitor);
-        Logger.log(`canFitWindow: Using remaining space after snap: ${space.width}x${space.height}`);
-        return { space, edgeTiledIds };
-    }
-
-    // Descriptors carry the pre-tiling size; correct them to what each window will actually
-    // occupy (pending restore/smart-resize target, live frame when constrained, else preferred).
-    _resolveExistingDescriptorSizes(windows, workspaceWindows) {
-        for (const w of windows) {
-            const realWindow = workspaceWindows.find(win => win.get_id() === w.id);
-            if (!realWindow || WindowState.get(realWindow, IS_MINIATURE)) continue;
-            const size = this._descriptorSizeForExisting(realWindow);
-            w.width = size.width;
-            w.height = size.height;
-        }
     }
 
     _descriptorSizeForExisting(realWindow) {
@@ -3327,7 +3258,7 @@ export const TilingManager = GObject.registerClass({
 
     _appendNewWindowDescriptor(window, windows, overrideSize) {
         const { width, height } = this._sizeForNewWindow(window, overrideSize);
-        Logger.log(`canFitWindow: Window not in workspace - adding with size ${width}x${height} (preferred=${!!overrideSize || !!WindowState.get(window, 'preferredSize')})`);
+        Logger.log(`fitsAmong: Window not in workspace - adding with size ${width}x${height} (preferred=${!!overrideSize || !!WindowState.get(window, 'preferredSize')})`);
 
         const descriptor = new WindowDescriptor(window, windows.length, this._animationsManager);
         descriptor.width = width;
@@ -3337,7 +3268,7 @@ export const TilingManager = GObject.registerClass({
 
     _sizeForNewWindow(window, overrideSize) {
         if (overrideSize) {
-            Logger.log(`canFitWindow: Using overrideSize ${overrideSize.width}x${overrideSize.height}`);
+            Logger.log(`fitsAmong: Using overrideSize ${overrideSize.width}x${overrideSize.height}`);
             return { width: overrideSize.width, height: overrideSize.height };
         }
 
@@ -3345,7 +3276,7 @@ export const TilingManager = GObject.registerClass({
     }
 
     _updateExistingWindowDescriptor(window, windows, overrideSize, newWindowId) {
-        Logger.log('canFitWindow: Window already in workspace - checking current layout');
+        Logger.log('fitsAmong: Window already in workspace - checking current layout');
         const existingDescriptor = windows.find(w => w.id === newWindowId);
         if (!existingDescriptor) return;
 
@@ -3592,6 +3523,7 @@ export const TilingManager = GObject.registerClass({
     }
 
     _isCappedParticipant(w, reference, focusId) {
+        if (this._yields?.(w)) return false;
         // Mutter refused this newcomer focus, so the user didn't ask for it; not even as the
         // pass's own subject does it get to push the window they are working in aside.
         if (this._isArrivalPending(w) && WindowState.get(w, 'focusVerdict') === 'denied')
@@ -3869,8 +3801,8 @@ export const TilingManager = GObject.registerClass({
             !pool.some(w => WindowState.get(w, 'restoreAnchorCenter'));
     }
 
-    // A dry run's reference may not be on this workspace yet (sacred return), so it's placed like
-    // canFitWindow does. An edge preview knows where the dragged window lands, so the rest can give
+    // A dry run's reference may not be on this workspace yet (sacred return), so it's added
+    // as a candidate. An edge preview knows where the dragged window lands, so the rest can give
     // way now; any other drag leaves sizes alone until the drop.
     _runAllocation(metaWindows, descriptors, tileArea, workspace, reference, apply) {
         if (this.isDragging && !(this.dragRemainingSpace && this._dragMiniaturizationAllowed)) return null;
@@ -3924,6 +3856,36 @@ export const TilingManager = GObject.registerClass({
                 d.height = size.height;
             }
         }
+    }
+
+    // Edge tiles on both sides leave the mosaic no room at all; a tiling pass doesn't report that.
+    _isWalledOff(window, workspace, monitor) {
+        const sides = new Set((this._edgeTilingManager?.getEdgeTiledWindows(workspace, monitor) ?? [])
+            .filter(w => w.window !== window).map(w => ZONE_SIDE[w.zone]));
+        return sides.has('left') && sides.has('right');
+    }
+
+    // Whether the window would fit on a workspace, others giving way, the way it is decided for a
+    // new one.
+    fitsAmong(window, workspace, monitor, yields = null) {
+        if (this._sacredIsolationVerdict(window, workspace, monitor) === 'blocked') return false;
+        if (this._isWalledOff(window, workspace, monitor)) return false;
+        const alreadyThere = window.get_workspace() === workspace;
+        const overrideSize = WindowState.get(window, 'targetRestoredSize') ??
+            (alreadyThere ? null : this.getPreferredSize(window));
+        this._yields = yields;
+        try {
+            return !this.retileWithAllocation(workspace, monitor, window, { dryRun: true, overrideSize }).overflow;
+        } finally {
+            this._yields = null;
+        }
+    }
+
+    // Whether it would fit as one that isn't being used, a thumbnail if need be. There must still be
+    // room to use it by turning the others into thumbnails, or it could never be opened there.
+    fitsUnused(window, workspace, monitor) {
+        return this.fitsAmong(window, workspace, monitor, w => w === window) &&
+            this.fitsAmong(window, workspace, monitor, w => w !== window);
     }
 
     // overrideSize only matters to a dry run that places the reference as a candidate.
