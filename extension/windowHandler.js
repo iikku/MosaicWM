@@ -660,6 +660,8 @@ export const WindowHandler = GObject.registerClass({
             const head = this._evaluationQueue[0].window;
             if (this._focusVerdictWatches.has(head) && !(await this._awaitFocusVerdict(head)))
                 return;
+            // A producer or the verdict can resume this in the middle of a frame.
+            await this._outsideFrame();
             let { window, workspace, monitor } = this._evaluationQueue.shift();
             WindowState.remove(window, 'pendingInQueue');
             WindowState.set(window, 'lastEvaluatedAt', monotonicNow());
@@ -687,6 +689,31 @@ export const WindowHandler = GObject.registerClass({
 
         this._isEvaluatingQueue = false;
         this._ext.resizeHandler?.flushQueueDeferredRetiles();
+    }
+
+    // Mutter aborts the whole session when a workspace is switched while it draws a frame.
+    _outsideFrame() {
+        return new Promise(resolve => {
+            this._timeoutRegistry.addIdle(() => {
+                resolve();
+                return GLib.SOURCE_REMOVE;
+            }, 'windowHandler_outsideFrame');
+        });
+    }
+
+    // Runs the callback once the actor is mapped. In the overview and during a workspace switch
+    // that happens while a clone of the window is being painted, when nothing may be moved yet, so
+    // it waits until the frame is done.
+    _whenMapped(actor, callback) {
+        const signalId = actor.connect('notify::mapped', () => {
+            if (!actor.mapped) return;
+            actor.disconnect(signalId);
+            if (actor.is_in_clone_paint())
+                this._timeoutRegistry.addIdle(callback, 'windowHandler_mappedInPaint');
+            else
+                callback();
+        });
+        return signalId;
     }
 
     // meta_window_show emits 'shown' only once it has focused the window, queued its focus
@@ -1154,10 +1181,8 @@ export const WindowHandler = GObject.registerClass({
                 if (actor.mapped) {
                     this._ext.animationsManager.runDeferredEntrance(window);
                 } else {
-                    const mappedSignalId = actor.connect('notify::mapped', () => {
-                        if (!actor.mapped) return;
-                        actor.disconnect(mappedSignalId);
-                        this._ext.animationsManager.runDeferredEntrance(window);
+                    this._whenMapped(actor, () => {
+                        if (isWindowAlive(window)) this._ext.animationsManager.runDeferredEntrance(window);
                     });
                 }
             }
@@ -1170,7 +1195,7 @@ export const WindowHandler = GObject.registerClass({
                 if (processed) return;
                 processed = true;
 
-                if (signalId) actor.disconnect(signalId);
+                if (signalId && !actor.is_destroyed() && GObject.signal_handler_is_connected(actor, signalId)) actor.disconnect(signalId);
                 if (timeoutId) this._timeoutRegistry.remove(timeoutId);
 
                 // Placement can unmaximize in place; the notify handler has to see that flip.
@@ -1187,8 +1212,8 @@ export const WindowHandler = GObject.registerClass({
             if (actor.mapped) {
                 processOnce();
             } else {
-                signalId = actor.connect('notify::mapped', () => {
-                    if (actor.mapped) processOnce();
+                signalId = this._whenMapped(actor, () => {
+                    if (isWindowAlive(window)) processOnce();
                 });
             }
 
