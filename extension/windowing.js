@@ -49,6 +49,7 @@ export const WindowingManager = GObject.registerClass({
         this._emptiedCheckId = 0;
 
         this.subWorkspaces = new SubWorkspaces();
+        this.subWorkspaces.insertWorkspace = index => this._insertWorkspace(index);
         this.subWorkspaces.enableKeys();
         this.transitions = null;
         this.homecoming = null;
