@@ -9,6 +9,8 @@ import Graphene from 'gi://Graphene';
 import Meta from 'gi://Meta';
 import St from 'gi://St';
 
+import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+
 import * as Logger from './logger.js';
 import * as constants from './constants.js';
 import * as WindowState from './windowState.js';
@@ -211,7 +213,6 @@ const MiniatureClickOverlay = GObject.registerClass({
         super._init({
             reactive: true,
             track_hover: true,
-            layout_manager: new Clutter.BinLayout(),
             x: tgt.x,
             y: tgt.y,
             width,
@@ -238,8 +239,6 @@ const MiniatureClickOverlay = GObject.registerClass({
             this._miniatureManager.restoreMiniature(window, null);
         };
         this.connect('button-press-event', (_actor, event) => {
-            // The button acts on the release and lets the press through to here.
-            if (this._closeButton.hover) return Clutter.EVENT_PROPAGATE;
             if (!startsMove(event) || !this._miniatureManager.beginMove(window, event)) restore();
             return Clutter.EVENT_STOP;
         });
@@ -265,44 +264,61 @@ const MiniatureClickOverlay = GObject.registerClass({
         });
     }
 
-    // Clicking anywhere else brings the window back, so closing it needs a target of its own.
+    // Clicking the miniature brings the window back, so closing it needs a target of its own. It
+    // sits astride the corner, over the neighbours and the panel, hence not a child of this actor.
     _addCloseButton() {
         const button = new St.Button({
-            style_class: 'window-close mosaicwm-miniature-close',
+            style_class: 'window-close',
             icon_name: 'preview-close-symbolic',
-            visible: false, // a tap has no hover, so the corner stays part of the thumbnail
+            track_hover: true,
+            visible: false,
             opacity: 0,
-            x_expand: true,
-            y_expand: true,
-            x_align: Clutter.ActorAlign.END,
-            y_align: Clutter.ActorAlign.START,
         });
         button.connect('clicked', () => this._window.delete(global.get_current_time()));
-        this.add_child(button);
+        button.connect('notify::hover', () => this._syncCloseButton());
         this.connect('notify::hover', () => this._syncCloseButton());
+        this.connect('notify::mapped', () => this._syncCloseButton());
+        Main.layoutManager.uiGroup.insert_child_above(button, Main.layoutManager.panelBox);
         return button;
     }
 
     _syncCloseButton() {
         if (this._destroyed) return;
-        const shown = this.hover && this._window.can_close();
-        if (shown) this._closeButton.show();
-        this._closeButton.ease({
+        const button = this._closeButton;
+        if (!this.mapped) {
+            button.remove_all_transitions();
+            button.set({ visible: false, opacity: 0 });
+            return;
+        }
+        const shown = (this.hover || button.hover) && this._window.can_close();
+        if (shown) {
+            button.show();
+            this._placeCloseButton();
+        }
+        button.ease({
             opacity: shown ? 255 : 0,
             duration: constants.MINIATURE_CLOSE_FADE_MS,
             mode: Clutter.AnimationMode.EASE_OUT_QUAD,
             onComplete: () => {
-                this._closeButton.visible = shown;
+                button.visible = shown;
             },
         });
     }
 
+    // Centered on the top right corner, but never cut off by the edge of the screen.
+    _placeCloseButton() {
+        const button = this._closeButton;
+        if (!button.visible) return;
+        const [, width] = button.get_preferred_width(-1);
+        const [, height] = button.get_preferred_height(-1);
+        const monitor = global.display.get_monitor_geometry(this._window.get_monitor());
+        button.set_position(
+            Math.round(Math.min(this.x + this.width - width / 2, monitor.x + monitor.width - width)),
+            Math.round(Math.max(this.y - height / 2, monitor.y)));
+    }
+
     _onHover() {
         if (this._destroyed) return;
-        if (this._closeButton.hover) {
-            this._cancelHoverRest();
-            return;
-        }
         if (!this._miniatureManager.isHoverFocusEnabled()) return;
 
         if (!this._miniatureManager.waitsForPointerRest()) {
@@ -340,11 +356,13 @@ const MiniatureClickOverlay = GObject.registerClass({
         if (this._destroyed) return;
         this.set_position(x, y);
         this.set_size(width, height);
+        this._placeCloseButton();
     }
 
     destroy() {
         this._destroyed = true;
         this._cancelHoverRest();
+        this._closeButton.destroy();
         super.destroy();
     }
 });
