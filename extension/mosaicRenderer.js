@@ -19,6 +19,7 @@ export class MosaicRenderer {
         // while it is open; clearOverviewLayouts drops them on hide.
         this._overviewLayouts = new Map();
         this._slotBlends = [];
+        this.thumbnails = null;
     }
 
     // Key shape matches MosaicModel: workspace index plus monitor, not the GObject itself, because
@@ -91,6 +92,8 @@ export class MosaicRenderer {
     // own addWindow/removeWindow set it. layout_changed merely schedules allocation, so without the
     // flag the pass keeps using the slots already present.
     publishToOverview(workspace, monitor) {
+        this.thumbnails?.sync(workspace);
+
         const layouts = this._overviewLayouts.get(this._key(workspace, monitor));
         if (!layouts || layouts.size === 0) return;
 

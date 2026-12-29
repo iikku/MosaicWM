@@ -17,6 +17,7 @@ import * as WindowPreviewModule from 'resource:///org/gnome/shell/ui/windowPrevi
 
 import { Homecoming } from './homecoming.js';
 import { SubWorkspaceTransitions } from './subWorkspaceTransitions.js';
+import { OverviewThumbnails } from './overviewThumbnails.js';
 import { SubWorkspaceVisuals } from './subWorkspaceVisuals.js';
 import { WindowingManager } from './windowing.js';
 import * as constants from './constants.js';
@@ -349,6 +350,7 @@ export default class WindowMosaicExtension extends Extension {
         this._overrideConflictingKeybindings();
 
         this._injectionManager = new InjectionManager();
+        this.mosaicRenderer.thumbnails = new OverviewThumbnails(this, this._injectionManager);
         this._subWorkspaceVisuals = new SubWorkspaceVisuals(this.windowingManager.subWorkspaces, this._injectionManager);
         this.windowingManager.homecoming = new Homecoming(this);
         this.windowingManager.transitions = new SubWorkspaceTransitions(this.windowingManager.subWorkspaces, this._injectionManager);
