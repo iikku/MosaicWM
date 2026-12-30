@@ -43,3 +43,25 @@
 .ws-switcher-indicator.mosaicwm-before-sub-workspace {
     margin-right: 0;
 }
+
+/* The same unit in GNOME's Workspace Indicator extension. The tray takes 2px off the 5px
+   the indicator leaves above and below a workspace. */
+.workspace-indicator .mosaicwm-indicator-group {
+    background-color: st-transparentize(-st-accent-color, 0.5);
+    border-radius: 6px;
+    margin: 2px 0;
+    spacing: 2px;
+}
+
+.workspace-indicator .mosaicwm-indicator-group StButton > .workspace-box {
+    padding: 3px 0;
+}
+
+.workspace-indicator .mosaicwm-indicator-group .mosaicwm-sub-workspace > .workspace-box {
+    padding: 6px 0;
+}
+
+.workspace-indicator .mosaicwm-indicator-group .mosaicwm-sub-workspace .workspace {
+    width: 38px;
+    border-radius: 3px;
+}

@@ -8,6 +8,8 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as WorkspaceSwitcherPopup from 'resource:///org/gnome/shell/ui/workspaceSwitcherPopup.js';
 import * as WorkspaceThumbnail from 'resource:///org/gnome/shell/ui/workspaceThumbnail.js';
 
+import { WorkspaceIndicatorGroups } from './workspaceIndicator.js';
+
 // A sub-workspace is drawn smaller than its home and close to it, both on a shared tray.
 const SUB_THUMBNAIL_SCALE = 0.78;
 const INNER_GAP = 4;
@@ -33,6 +35,7 @@ export class SubWorkspaceVisuals {
         this._patchPanelDots(injectionManager);
         this._patchSwitcher(injectionManager);
 
+        this._indicatorGroups = new WorkspaceIndicatorGroups(subWorkspaces);
         subWorkspaces.onChanged = () => this._sync();
         this._sync();
     }
@@ -48,6 +51,7 @@ export class SubWorkspaceVisuals {
     _sync() {
         this._thumbnailsBox?.queue_relayout();
         this._panelDots?._updateExpansion?.();
+        this._indicatorGroups.queueSync();
     }
 
     // --- Overview thumbnails
@@ -274,6 +278,7 @@ export class SubWorkspaceVisuals {
     // The injections are undone by their manager, before this is called.
     destroy() {
         this._subWorkspaces.onChanged = null;
+        this._indicatorGroups.destroy();
         for (const [thumbnailsBox, trays] of this._trays) {
             thumbnailsBox.disconnectObject(this);
             for (const tray of trays) tray.destroy();
