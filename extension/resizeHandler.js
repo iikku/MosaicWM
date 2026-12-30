@@ -31,6 +31,7 @@ export const ResizeHandler = GObject.registerClass({
         this._resizeGracePeriod = null;
         this._lastResizeWindow = null;
         this._lastResizeTime = 0;
+        this._releasedAnswerTime = 0;
         this._lastTileTimes = new WeakMap();
         this._manualResizeWindowId = null;
         this._resizeStart = null;
@@ -192,6 +193,8 @@ export const ResizeHandler = GObject.registerClass({
         if (this._endUntouchedResize(window)) return;
 
         this._manualResizeWindowId = null;
+        MosaicConstraints.watchEchoes(window);
+        this._releasedAnswerTime = monotonicNow();
         // The final retile below supersedes any tick still queued; one firing after
         // an overflow move would tile a workspace the window already left.
         this._cancelResizeTick();
@@ -678,7 +681,24 @@ export const ResizeHandler = GObject.registerClass({
         }
     }
 
+    // Taking such an answer for a wish requests it once more, and with two sizes on their way
+    // the window flips between them every frame.
+    _isReleaseEcho(window, rect) {
+        const now = monotonicNow();
+        if (now - this._releasedAnswerTime >= constants.RESIZE_SETTLE_DELAY_MS * 2) {
+            MosaicConstraints.stopWatchingEchoes(window);
+            return false;
+        }
+        this._releasedAnswerTime = now;
+        return MosaicConstraints.isEcho(window, rect);
+    }
+
     _maybeSaveAmbientPreferredSize(window, rect, clientOwnedSize) {
+        if (this._isReleaseEcho(window, rect)) {
+            Logger.log(`onSizeChanged: ${window.get_id()} answered our own request ${rect.width}x${rect.height}`);
+            return;
+        }
+
         // Not constrained and not manual: an initial placement or a legitimate external
         // resize, but still guarded against transition states that report a transient size.
         if (this._inResizeTransition(window, clientOwnedSize)) {

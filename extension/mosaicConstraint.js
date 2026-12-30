@@ -41,6 +41,7 @@ export class MosaicConstraintManager {
         this._entries = new Map();
         this._moving = new Map();
         this._requested = new Map();
+        this._sinceRelease = new Map();
     }
 
     // A move_resize_frame the solver cannot alter, as the armed constraint outranks the work-area
@@ -87,8 +88,26 @@ export class MosaicConstraintManager {
             Math.abs(rect.width - size.width) <= tol && Math.abs(rect.height - size.height) <= tol);
     }
 
+    // A slow client is still answering the drag when the button comes up, and answers our own
+    // requests after that. Only the former say what the user wanted. The short history above
+    // can't tell them apart: it also holds sizes from before the release, and it runs out.
+    watchEchoes(window) {
+        this._sinceRelease.set(window.get_id(), []);
+    }
+
+    stopWatchingEchoes(window) {
+        this._sinceRelease.delete(window.get_id());
+    }
+
+    isEcho(window, rect) {
+        const tol = constants.EASE_TARGET_TOLERANCE_PX;
+        return (this._sinceRelease.get(window.get_id()) ?? []).some(size =>
+            Math.abs(rect.width - size.width) <= tol && Math.abs(rect.height - size.height) <= tol);
+    }
+
     _recordRequest(window, region) {
         const id = window.get_id();
+        this._sinceRelease.get(id)?.push({ width: region.width, height: region.height });
         const sizes = this._requested.get(id) ?? [];
         sizes.push({ width: region.width, height: region.height });
         if (sizes.length > constants.REQUESTED_SIZE_HISTORY) sizes.shift();
@@ -111,6 +130,7 @@ export class MosaicConstraintManager {
         const id = window?.get_id?.();
         if (id === undefined) return;
         this._requested.delete(id);
+        this._sinceRelease.delete(id);
         const entry = this._entries.get(id);
         if (!entry) return;
         // A dead window can segfault libmutter, so the removal call goes only to live ones.
@@ -127,6 +147,7 @@ export class MosaicConstraintManager {
         }
         this._entries.clear();
         this._requested.clear();
+        this._sinceRelease.clear();
     }
 }
 
